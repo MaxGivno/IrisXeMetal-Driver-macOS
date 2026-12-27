@@ -764,6 +764,31 @@ static const char *texSampleText(XeTex *x) {
     if (locked) IOSurfaceUnlock(x->ios, kIOSurfaceLockReadOnly, NULL);
     return out;
 }
+// v0.70.56 (#9): true when any of the 64 sample points of a texture's first level is not zero - the CPU view of
+// what the GPU wrote. Used to catch compute kernels that write an IOSurface-backed texture without declaring it.
+static bool texSampleNonZero(XeTex *x) {
+    const uint8_t *base = NULL; size_t pitch = 0; bool locked = false;
+    if (x->ios && x->iosDirect) {
+        if (IOSurfaceLock(x->ios, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) return false;
+        locked = true;
+        bool planes = IOSurfaceGetPlaneCount(x->ios) > 0;
+        base = planes ? IOSurfaceGetBaseAddressOfPlane(x->ios, x->iosPlane) : IOSurfaceGetBaseAddress(x->ios);
+        pitch = planes ? IOSurfaceGetBytesPerRowOfPlane(x->ios, x->iosPlane) : IOSurfaceGetBytesPerRow(x->ios);
+    } else if (x->buf && !x->tiledColor) {
+        base = ((uint8_t *(*)(id, SEL))objc_msgSend)(x->buf, sel_registerName("contents"));
+        if (base) base += x->bufOff;
+        pitch = x->pitch;
+    }
+    if (!base || !pitch || !x->width || !x->height || x->bpp == 0) { if (locked) IOSurfaceUnlock(x->ios, kIOSurfaceLockReadOnly, NULL); return false; }
+    bool nz = false;
+    for (unsigned i = 0; i < 64 && !nz; i++) {
+        size_t yy = (x->height - 1) * (i / 8) / 7, xx = (x->width - 1) * (i % 8) / 7;
+        const uint8_t *px = base + yy * pitch + xx * x->bpp;
+        for (NSUInteger b = 0; b < x->bpp && b < 16; b++) if (px[b]) { nz = true; break; }
+    }
+    if (locked) IOSurfaceUnlock(x->ios, kIOSurfaceLockReadOnly, NULL);
+    return nz;
+}
 static void dispatchCommon(id self, MTLSize groups, MTLSize tpg, NSUInteger gridX, NSUInteger gridY, NSUInteger gridZ) {
     XeComputeState *st = cstate(self);
     NSData *code = st->pipe ? *(id *)((char *)st->pipe + ivar_getOffset(gPipeCode)) : nil;
@@ -871,6 +896,32 @@ static void dispatchCommon(id self, MTLSize groups, MTLSize tpg, NSUInteger grid
         if (!t || object_getClass(t) != gTexClass) continue;
         XeTex *x = tex(t);
         if ((x->usage & MTLTextureUsageShaderWrite) || ((wr >> i) & 1)) markIOS(cb, t);
+    }
+    // v0.70.56 (#9, Photos viewer blank): Core Image's compute kernels write their IOSurface-backed destination
+    // planes without declaring MTLTextureUsageShaderWrite or a texwrite bit, so the markIOS loop above never marks
+    // them and the surface the viewer displays stays zero-filled. Catch the undeclared writes here: after the command
+    // buffer completes, sample every bound IOSurface-backed, copied (not direct), not-yet-marked texture; if any of
+    // the 64 sample points is non-zero, copy the texture out to its surface. A texture the GPU never touched samples
+    // zero and is left alone; a source texture copies back the bytes it was copied in with (content-neutral).
+    if (k && cb) {
+        NSMutableArray *cands = [NSMutableArray array];
+        for (int i = 0; i < XE_MAX_TEX; i++) {
+            id t = texs[i];
+            if (!t || object_getClass(t) != gTexClass) continue;
+            XeTex *x = tex(t);
+            if (x->ios && !x->iosDirect && !x->iosWritten) [cands addObject:t];
+        }
+        if (cands.count) {
+            [cands retain];
+            ((void (*)(id, SEL, id))objc_msgSend)(cb, sel_registerName("addCompletedHandler:"), ^(id b) {
+                for (id u in cands) {
+                    XeTex *x = tex(u);
+                    if (!x || !x->ios || x->iosDirect || x->iosWritten) continue;
+                    if (texSampleNonZero(x)) { iosCopy(x, true); x->iosWritten = true; }
+                }
+                [cands release];
+            });
+        }
     }
     // v0.70.54 (#9, MaxGivno: Core Image's YUV planes are only sources; the kernel writes slot 0, which v0.70.53 did not
     // show): the first 3 dispatches of every kernel name describe EVERY texture slot, and after the GPU finishes, what
