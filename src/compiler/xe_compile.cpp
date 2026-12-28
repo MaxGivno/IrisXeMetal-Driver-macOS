@@ -728,7 +728,8 @@ public:
         };
         for (auto &kv : vals) consider(kv.first);
         for (auto &kv : vvals) if (!vals.count(kv.first)) consider(kv.first);
-        std::sort(cand.begin(), cand.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+        std::sort(cand.begin(), cand.end(), [&](const auto &a, const auto &b) {
+            return a.first != b.first ? a.first < b.first : layoutPos[a.second] < layoutPos[b.second]; });
         for (auto &c : cand) {
             int fr = 0; for (int r = REG_FIRST; r < REG_END; r++) if (!inUse[r]) fr++;
             if (fr >= want) break;
@@ -758,7 +759,8 @@ public:
             if (!evictable(v)) return;
             int d = nextUse(v);
             size_t n = regsOf(v).size();
-            if (d > bd || (d == bd && n > bn)) { bd = d; best = v; bn = n; }
+            // v0.70.59: equal ones by position, not by address: the same shader always gives the same code
+            if (d > bd || (d == bd && (n > bn || (n == bn && layoutPos[v] < layoutPos[best])))) { bd = d; best = v; bn = n; }
         };
         for (auto &kv : vals) consider(kv.first);
         for (auto &kv : vvals) if (!vals.count(kv.first)) consider(kv.first);
