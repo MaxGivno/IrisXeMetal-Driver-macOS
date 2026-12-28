@@ -1,129 +1,116 @@
 name: IrisXe build
 
+# Fork-only test build of the Metal driver bundle (the shader compiler is part of it), for when no macos-15-intel
+# machine is free. Not for upstream. It builds no kexts. macos-15 is Apple silicon with the same macOS 15 and
+# Xcode 16.4 as macos-15-intel; everything is compiled for x86_64, and x86_64 tools run under Rosetta.
 on:
-  # started by hand only: Actions -> IrisXe build -> Run workflow
   workflow_dispatch:
     inputs:
-      version:
-        description: "Version number (empty = the one in the Makefile)"
-        required: false
-        default: ""
+      runner:
+        description: "Build machine (macos-15 is closest to the upstream build)"
+        type: choice
+        options: [macos-15, macos-26-intel]
+        default: macos-15
+
+permissions:
+  contents: read
 
 jobs:
-  build:
-    # Intel runner: the Metal driver links an x86_64 LLVM (our shader compiler)
-    runs-on: macos-15-intel
+  bundle:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
 
-      - name: Version
+      - name: Version and toolchain
         id: ver
         run: |
-          V="${{ inputs.version }}"
-          [ -n "$V" ] || V=$(sed -n 's/^VERSION ?= *//p' Makefile | head -1)
-          echo "Version: $V"
+          V=$(sed -n 's/^VERSION ?= *//p' Makefile | head -1)
           echo "v=$V" >> "$GITHUB_OUTPUT"
+          echo "Version: $V"; sw_vers; uname -m
+          xcodebuild -version; xcrun --sdk macosx --show-sdk-version
+          arch -x86_64 /usr/bin/true
+          # Xcode 26 ships without the Metal compiler
+          xcrun -sdk macosx metal --version || { xcodebuild -downloadComponent MetalToolchain && xcrun -sdk macosx metal --version; }
 
-      - name: Show toolchain
-        run: |
-          xcodebuild -version
-          xcrun --sdk macosx --show-sdk-path
-
-      # Homebrew builds no Intel packages since September 2026, so `brew install llvm` compiled all of LLVM (hours).
-      # We need only LLVM's bitcode reader, IR and TransformUtils libraries: built here once (about 20-30 minutes,
-      # no zlib/zstd/libxml2, so nothing outside macOS is needed), then kept in the Actions cache and reused.
       - name: Restore our small LLVM from the cache
         id: llvmcache
         uses: actions/cache/restore@v4
         with:
           path: ~/llvm-min
-          key: llvm-min-20.1.8-x86_64-macos13-rtti-v2
+          key: llvm-min-20.1.8-x86_64-macos13-rtti-fork1-${{ inputs.runner }}
 
+      # Same source and options as the upstream workflow; added: the source checksum, the x86_64 host triple
+      # (Apple silicon would answer arm64) and llvm-as (for the regression test).
       - name: Build our small LLVM (first time only)
         if: steps.llvmcache.outputs.cache-hit != 'true'
         run: |
           mkdir -p ~/llvm-min && cd ~/llvm-min
           curl -fsSL -o llvm.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-20.1.8/llvm-project-20.1.8.src.tar.xz
+          echo "6898f963c8e938981e6c4a302e83ec5beb4630147c7311183cf61069af16333d  llvm.tar.xz" | shasum -a 256 -c -
           tar xf llvm.tar.xz && rm llvm.tar.xz
           mv llvm-project-20.1.8.src src
           cmake -S src/llvm -B build -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 -DLLVM_HOST_TRIPLE=x86_64-apple-darwin \
             -DLLVM_TARGETS_TO_BUILD=X86 -DLLVM_ENABLE_RTTI=ON -DLLVM_ENABLE_EH=ON -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_LIBXML2=OFF \
             -DLLVM_ENABLE_LIBEDIT=OFF -DLLVM_ENABLE_BINDINGS=OFF -DLLVM_INCLUDE_TESTS=OFF \
             -DLLVM_INCLUDE_BENCHMARKS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF -DLLVM_INCLUDE_DOCS=OFF
-          cmake --build build -j "$(sysctl -n hw.ncpu)" --target llvm-config LLVMBitReader LLVMCore LLVMTransformUtils
-          # llvm-config in a build tree reports src/llvm/include only: put the generated headers (llvm/Config/...) there too
+          cmake --build build -j "$(sysctl -n hw.ncpu)" --target llvm-config LLVMBitReader LLVMCore LLVMTransformUtils llvm-as
           cp -R build/include/. src/llvm/include/
-          # keep only what linking needs (headers in src, static libraries + llvm-config in build)
           find build -name '*.o' -delete
           rm -rf src/clang src/lldb src/mlir src/flang src/libcxx src/libcxxabi src/openmp src/polly src/compiler-rt \
                  src/lld src/bolt src/clang-tools-extra src/llvm/test src/llvm/unittests src/llvm/docs
-          du -sh ~/llvm-min
 
-      - name: Save our small LLVM in the cache (right away, even if the driver build fails later)
+      - name: Save our small LLVM in the cache
         if: steps.llvmcache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ~/llvm-min
-          key: llvm-min-20.1.8-x86_64-macos13-rtti-v2
+          key: llvm-min-20.1.8-x86_64-macos13-rtti-fork1-${{ inputs.runner }}
 
-      - name: Check our small LLVM
+      - name: Build the Metal bundle and its test tool
         run: |
           LC=~/llvm-min/build/bin/llvm-config
           "$LC" --version
-          "$LC" --includedir
-          "$LC" --link-static --libs bitreader core transformutils
-          "$LC" --link-static --system-libs bitreader core transformutils
-          echo "LLVM_CONFIG=$LC" >> "$GITHUB_ENV"
+          make LLVM_CONFIG="$LC" build/IrisXeMTLDriver.bundle build/irisxe-metaltest build/irisxe-kernels.metallib
 
-      - name: Build kexts, Metal driver and tools
-        run: make VERSION="${{ steps.ver.outputs.v }}" LLVM_CONFIG="$LLVM_CONFIG"
-
-      - name: Check binaries
-        run: |
-          file build/IrisXeCore.kext/Contents/MacOS/IrisXeCore build/IrisXeFB.kext/Contents/MacOS/IrisXeFB build/IrisXeAccel.kext/Contents/MacOS/IrisXeAccel build/IrisXeAGDC.kext/Contents/MacOS/IrisXeAGDC build/irisxe-agdctest
-          file build/IrisXeMTLDriver.bundle/Contents/MacOS/IrisXeMTLDriver build/irisxe-metaltest
-
-      - name: Check the Metal driver, its compiler, and that nothing needs Homebrew
+      - name: Check the bundle
         run: |
           B=build/IrisXeMTLDriver.bundle/Contents
           C=$B/Frameworks/libIrisXeCompiler.dylib
-          ls -la "$B/MacOS/" "$B/Frameworks/" build/irisxe-kernels.metallib || true
-          echo "== exported by the compiler:"; nm -gU "$C" | head -20
-          nm -gU "$C" | grep -q _irisxe_compile_air || { echo "ERROR: compiler does not export irisxe_compile_air"; exit 1; }
-          for f in "$B/MacOS/IrisXeMTLDriver" "$C"; do
-            echo "== $f"; otool -L "$f"
-            # (v0.25.0 had "! otool | grep" here, which never fails a step)
-            if otool -L "$f" | grep -E "/usr/local|/opt/homebrew"; then
-              echo "ERROR: $f needs a Homebrew library that users don't have"; exit 1
-            fi
+          for f in "$B/MacOS/IrisXeMTLDriver" "$C" build/irisxe-metaltest; do
+            echo "== $f"; lipo -archs "$f"; [ "$(lipo -archs "$f")" = x86_64 ]
+            otool -l "$f" | grep -A4 LC_BUILD_VERSION
+            otool -L "$f"
+            if otool -L "$f" | grep -E "/usr/local|/opt/homebrew"; then echo "ERROR: $f needs Homebrew"; exit 1; fi
           done
+          nm -gU "$C" | grep _irisxe_compile_air
           if nm -u "$B/MacOS/IrisXeMTLDriver" | grep -i llvm; then echo "ERROR: LLVM in the bundle itself"; exit 1; fi
-          ls -la "$B/MacOS/" "$B/Frameworks/" build/irisxe-kernels.metallib
+          codesign --verify --strict build/IrisXeMTLDriver.bundle
 
-      - name: Check IrisXeAccel links against Apple's IOAcceleratorFamily2 (macOS 15)
-        run: bash tools/accelgen/check_links.sh build/IrisXeAccel.kext/Contents/MacOS/IrisXeAccel
-
-      - name: Check IrisXeAGDC links against Apple's AppleGraphicsDeviceControl (macOS 15)
+      # the very dylib that ships, not a separate build of the compiler
+      - name: Run the simulator tests on the built compiler
         run: |
-          /usr/libexec/PlistBuddy -c "Print :OSBundleLibraries" build/IrisXeAGDC.kext/Contents/Info.plist
-          bash tools/agdc/check_links.sh build/IrisXeAGDC.kext/Contents/MacOS/IrisXeAGDC
-
-      - name: Research - what Metal Performance Shaders expects (writes build/irisxe-mps-research.txt)
-        continue-on-error: true
-        run: |
-          bash tools/mps-research/run.sh build/irisxe-mps-research.txt || true
-          touch build/irisxe-mps-research.txt
-          head -40 build/irisxe-mps-research.txt
+          mkdir t
+          cp build/IrisXeMTLDriver.bundle/Contents/Frameworks/libIrisXeCompiler.dylib t/
+          xcrun clang++ -arch x86_64 -mmacosx-version-min=13.0 -std=c++17 tools/xec/xec_test.cpp t/libIrisXeCompiler.dylib -o t/xec_test
+          AS=~/llvm-min/build/bin/llvm-as
+          python3 tools/xec/sim_uniform.py t/xec_test "$AS" t
+          python3 tools/xec/gen_stress.py t/s.ll
+          "$AS" t/s.ll -o t/s.bc
+          for k in big_chain live_loops wide_live; do t/xec_test t/s.bc $k t/$k.bin; done
+          python3 tools/xec/sim_stress.py t
+          shasum -a 256 t/big_chain.bin t/live_loops.bin t/wide_live.bin
 
       - name: Package
         run: |
-          cp scripts/install-*.sh scripts/irisxe-pipe-test.sh scripts/irisxe-fulltest.sh scripts/irisxe-linetest.sh scripts/irisxe-pstest.sh scripts/irisxe-wallpapertest.sh scripts/irisxe-videotest.sh scripts/irisxe-videodecode.sh scripts/irisxe-brighttest.sh scripts/irisxe-lidtest.sh scripts/irisxe-bootlog.sh scripts/irisxe-apptest.sh scripts/irisxe-bravetest.sh scripts/irisxe-speedtest.sh scripts/irisxe-batchtest.sh scripts/irisxe-hangdump.sh scripts/irisxe-airdump.sh scripts/irisxe-fps.sh scripts/irisxe-profile.sh scripts/irisxe-animtest.sh build/
+          cp scripts/install-bundle.sh build/
           cd build
-          chmod +x install-*.sh
-          zip -r "IrisXe-${{ steps.ver.outputs.v }}.zip" irisxe-pipe-test.sh irisxe-fulltest.sh irisxe-linetest.sh irisxe-pstest.sh irisxe-wallpapertest.sh irisxe-videotest.sh irisxe-videodecode.sh irisxe-brighttest.sh irisxe-lidtest.sh irisxe-bootlog.sh irisxe-apptest.sh irisxe-bravetest.sh irisxe-speedtest.sh irisxe-batchtest.sh irisxe-hangdump.sh irisxe-airdump.sh irisxe-fps.sh irisxe-profile.sh irisxe-animtest.sh irisxe-vtdecode install-all.sh install-accel.sh install-fb.sh install-bundle.sh install-core.sh install-agdc.sh install-kext-common.sh irisxe-mps-research.txt IrisXeCore.kext IrisXeFB.kext IrisXeAccel.kext IrisXeAGDC.kext irisxe-agdctest IrisXeMTLDriver.bundle irisxe-metaltest irisxe-kernels.metallib irisxe-kernels.ll irisxe-mtkdemo irisxe-mtkdemo.metallib
+          { echo "commit ${{ github.sha }}"; echo "runner ${{ inputs.runner }}"; sw_vers; xcodebuild -version; } > BUILD-INFO.txt
+          zip -ry "IrisXe-bundle-${{ steps.ver.outputs.v }}.zip" IrisXeMTLDriver.bundle irisxe-metaltest irisxe-kernels.metallib install-bundle.sh BUILD-INFO.txt
+          shasum -a 256 "IrisXe-bundle-${{ steps.ver.outputs.v }}.zip"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: IrisXe-${{ steps.ver.outputs.v }}
-          path: build/IrisXe-${{ steps.ver.outputs.v }}.zip
+          name: IrisXe-bundle-${{ steps.ver.outputs.v }}
+          path: build/IrisXe-bundle-${{ steps.ver.outputs.v }}.zip
