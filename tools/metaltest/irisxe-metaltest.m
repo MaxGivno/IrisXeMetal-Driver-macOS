@@ -2232,6 +2232,26 @@ static int texMoreTest(void) {
     }
 }
 
+// ---- v0.70.69: arguments of a stitchable function ----
+// Core Image makes such a function from every kernel written as source text and crashes if Metal answers no arguments.
+static int reflectTest(void) {
+    @autoreleasepool {
+        id<MTLDevice> d = ourDevice();
+        if (!d) { printf("    no IrisXe device\n"); return 2; }
+        NSError *e = nil;
+        id<MTLLibrary> lib = [[d newLibraryWithSource:@"[[stitchable]] float4 xe_reflect(float4 a, float b) { return a * b; }"
+                                              options:nil error:&e] autorelease];
+        id f = [[lib newFunctionWithName:@"xe_reflect"] autorelease];
+        if (!f) { printf("    no function: %s\n", e ? e.localizedDescription.UTF8String : "?"); return 3; }
+        NSArray *a = ((id (*)(id, SEL))objc_msgSend)(f, sel_registerName("arguments"));
+        id ret = ((id (*)(id, SEL))objc_msgSend)(f, sel_registerName("returnType"));
+        bool ok = a.count == 2 && ret && [[a[0] name] isEqual:@"a"] && [[a[1] name] isEqual:@"b"];
+        printf("    stitchable function: %lu arguments (want 2: a, b), return type %s: %s\n", (unsigned long)a.count,
+               ret ? "known" : "missing", ok ? "PASS" : "FAIL");
+        return ok ? 0 : 1;
+    }
+}
+
 // ---- [18g] v0.37.0: generateMipmapsForTexture, depth textures in fragment functions ----
 static int genMipDepthTest(void) {
     @autoreleasepool {
@@ -4286,6 +4306,7 @@ int main(int argc, const char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--mrt")) return mrtTest();
     if (argc > 1 && !strcmp(argv[1], "--texmore")) return texMoreTest();
     if (argc > 1 && !strcmp(argv[1], "--genmips")) return genMipDepthTest();
+    if (argc > 1 && !strcmp(argv[1], "--reflect")) return reflectTest();        // v0.70.69
     if (argc > 1 && !strcmp(argv[1], "--window")) return windowTest();
     if (argc > 1 && !strcmp(argv[1], "--missing"))                 // --missing [program] [minutes]
         return missingReport(argc > 2 ? argv[2] : NULL, argc > 3 ? atoi(argv[3]) : 0);
