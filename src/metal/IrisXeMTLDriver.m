@@ -147,7 +147,7 @@ static id makeBuffer(id dev, void *ptr, NSUInteger len, NSUInteger opts, id deal
     SEL s = sel_registerName("initWithDevice:pointer:length:options:sysMemSize:vidMemSize:args:argsSize:deallocator:");
     id b = ((id (*)(id, SEL, id, void *, NSUInteger, NSUInteger, NSUInteger, NSUInteger, void *, uint32_t, id))objc_msgSend)(
         [gBufClass alloc], s, dev, (void *)base, len, opts, sys, 0, args, XE_RES_ARGS_SIZE, dealloc);
-    os_log(gLog, "IrisXeMTL: newBuffer length %lu options 0x%lx pointer %p -> %p", (unsigned long)len,
+    os_log_debug(gLog, "IrisXeMTL: newBuffer length %lu options 0x%lx pointer %p -> %p", (unsigned long)len,
            (unsigned long)opts, ptr, b);
     return b;
 }
@@ -316,6 +316,7 @@ typedef struct { uint32_t type, size; uint32_t groups[3], tpg, gridX, nbuf, kern
 #define XE_INLINE_MAX   3968                          // bigger kernels go in a buffer (IrisXeCore 0.29+)
 #define XE_KERNEL_MAX   (1048576 * 4)                 // 4 MB (v0.51.9: Core Animation's big UberShader)
 #define XE_MAX_TPG 512
+#define XE_CSEG_MAX 24                                // v0.70.77: dispatches in one segment = XE_CPT_SLOTS (IrisXeSpaceABI.h)
 static Class gPipeClass, gComputeClass;
 static Ivar gPipeCode, gPipeInfo, gPipeCodeBuf, gPipeScratch, gPipeCSamp, gComputeState;
 static Ivar gPipeName;     // v0.70.54 (#9): the kernel's name, for per-kernel dispatch logging
@@ -349,7 +350,9 @@ static bool gDesktopBatch;                              // v0.51.37: "batch": ba
 typedef struct { id pipe; id buf[31]; NSUInteger off[31]; id tex[XE_MAX_TEX]; id samp[XE_MAX_SAMP];
                  NSUInteger tgLen;
                  id texHi[128 - XE_MAX_TEX];
-                 id sampHi[16 - XE_MAX_SAMP]; } XeComputeState;   // v0.70.53: samplers 8..15 (sampmap)   // v0.70.52: textures 8..127 (the kernel's texmap)   // v0.70.49: tgLen = setThreadgroupMemoryLength at index 0
+                 id sampHi[16 - XE_MAX_SAMP];                  // v0.70.53: samplers 8..15 (sampmap)   // v0.70.52: textures 8..127 (the kernel's texmap)   // v0.70.49: tgLen = setThreadgroupMemoryLength at index 0
+                 id arena; uint8_t *arenaPtr; NSUInteger arenaOff;   // v0.70.78: setBytes, packed
+                 id segCB; uint32_t segN; } XeComputeState;    // v0.70.77: the open segment of this encoder's dispatches
 
 static id xe_newComputePipelineWithKernel(id self, SEL _cmd, NSData *code) {
     if (!code.length || (code.length & 3) || code.length > 3968) return nil;   // IrisXeCore 0.26+: 3968 bytes (older: 2048)
@@ -614,11 +617,17 @@ static id xe_computeCommandEncoder(id self, SEL _cmd) {
     return [enc autorelease];
 }
 static id xe_computeCommandEncoderType(id self, SEL _cmd, NSUInteger type) { return xe_computeCommandEncoder(self, _cmd); }
+static void xe_cEndEncoding(id self, SEL _cmd) {           // v0.70.77: close the dispatches' segment
+    XeComputeState *st = cstate(self);
+    if (st->segCB) { endKernelCommand(st->segCB); st->segCB = nil; }
+    struct objc_super sup = { self, class_getSuperclass(gComputeClass) };
+    ((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, _cmd);
+}
 static void xe_computeDealloc(id self, SEL _cmd) {
     XeComputeState **slot = (XeComputeState **)((char *)self + ivar_getOffset(gComputeState));
     XeComputeState *st = *slot;
     if (st) {
-        [st->pipe release];
+        [st->pipe release]; [st->arena release];
         for (int i = 0; i < 31; i++) [st->buf[i] release];
         for (int i = 0; i < XE_MAX_TEX; i++) [st->tex[i] release];
         for (int i = 0; i < 128 - XE_MAX_TEX; i++) [st->texHi[i] release];
@@ -648,20 +657,32 @@ static void xe_setBufferOffset(id self, SEL _cmd, NSUInteger off, NSUInteger idx
 }
 
 // v0.51.16: what Metal Performance Shaders calls on a compute encoder (its MPSComputeEncoder wrapper only
-// forwards methods we respond to). setBytes: a small buffer kept alive with the command buffer.
-static char kXeKeepBytes;
+// forwards methods we respond to).
+// v0.70.78: setBytes packs the bytes into a 64 KB buffer per encoder (256-byte steps), as the render encoder does since
+// v0.68.45. A new buffer per call (a kernel call, page tables) was half the time of OpenGL programs: Apple's renderer
+// calls it for every glBegin. The buffer lives while it is bound (xe_setBuffer) or used (keepForCommandBuffer).
 static void xe_cSetBytes(id self, SEL _cmd, const void *bytes, NSUInteger len, NSUInteger idx) {
     if (idx >= 31) return;
+    XeComputeState *st = cstate(self);
+    if (!len) len = 4;
+    const NSUInteger kArena = 64 * 1024, need = (len + 255) & ~(NSUInteger)255;
+    const bool small = len <= 8 * 1024;
+    if (small && st->arena && st->arenaOff + need <= kArena) {
+        memcpy(st->arenaPtr + st->arenaOff, bytes, len);
+        xe_setBuffer(self, _cmd, st->arena, st->arenaOff, idx);
+        st->arenaOff += need;
+        return;
+    }
     id cb = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("commandBuffer"));
     id dev = cb ? ((id (*)(id, SEL))objc_msgSend)(cb, sel_registerName("device")) : nil;
-    id b = dev ? ((id (*)(id, SEL, const void *, NSUInteger, NSUInteger))objc_msgSend)(dev, sel_registerName("newBufferWithBytes:length:options:"),
-                                                                                       bytes, len ? len : 4, MTLResourceStorageModeShared) : nil;
-    if (!b) { os_log_error(gLog, "IrisXeMTL: compute setBytes: no buffer (%lu bytes)", (unsigned long)len); return; }
-    NSMutableArray *keep = objc_getAssociatedObject(cb, &kXeKeepBytes);
-    if (!keep) { keep = [NSMutableArray array]; objc_setAssociatedObject(cb, &kXeKeepBytes, keep, OBJC_ASSOCIATION_RETAIN); }
-    [keep addObject:b];
+    id b = dev ? ((id (*)(id, SEL, NSUInteger, NSUInteger))objc_msgSend)(dev, sel_registerName("newBufferWithLength:options:"),
+                                                                         small ? kArena : len, MTLResourceStorageModeShared) : nil;
+    uint8_t *p = b ? ((uint8_t *(*)(id, SEL))objc_msgSend)(b, sel_registerName("contents")) : NULL;
+    if (!p) { [b release]; os_log_error(gLog, "IrisXeMTL: compute setBytes: no buffer (%lu bytes)", (unsigned long)len); return; }
+    memcpy(p, bytes, len);
     xe_setBuffer(self, _cmd, b, 0, idx);
-    [b release];
+    if (small) { [st->arena release]; st->arena = b; st->arenaPtr = p; st->arenaOff = need; }
+    else [b release];
 }
 static void xe_cSetBuffers(id self, SEL _cmd, id const *bs, const NSUInteger *offs, NSRange r) {
     for (NSUInteger i = 0; i < r.length; i++) xe_setBuffer(self, _cmd, bs[i], offs ? offs[i] : 0, r.location + i);
@@ -851,7 +872,14 @@ static void dispatchCommon(id self, MTLSize groups, MTLSize tpg, NSUInteger grid
         sd[7 - k] = constSampler(cs[k]);
         nsamp = XE_MAX_SAMP;
     }
-    XeDispatchCmd *k = beginKernelCommand(cb, bufs, nres, size);
+    // v0.70.77: an encoder's dispatches go into one segment, back to back, as its draws do: IrisXeAccel sees them together
+    // and can run them as one GPU job (debug.irisxe_computebatch). Off: IRISXE_NOBATCH=1.
+    static int noBatch = -1;
+    if (noBatch < 0) noBatch = getenv("IRISXE_NOBATCH") != NULL;
+    size = (size + 63) & ~63ul;
+    bool fresh = noBatch || st->segCB != cb || st->segN >= XE_CSEG_MAX;
+    if (fresh && st->segCB) { endKernelCommand(st->segCB); st->segCB = nil; }
+    XeDispatchCmd *k = kernelCommandIn(cb, bufs, nres, size, fresh);
     if (k) {
         memset(k, 0, sizeof(*k));
         k->type = XE_KCMD_DISPATCH; k->size = (uint32_t)size;
@@ -885,7 +913,8 @@ static void dispatchCommon(id self, MTLSize groups, MTLSize tpg, NSUInteger grid
         memcpy(k->sampdesc, sd, sizeof(sd));
         if (recOn()) recordCmd("compute dispatch (not replayed)", k, sizeof(*k), NULL, 0);   // v0.44.2: a marker
     }
-    endKernelCommand(cb);
+    if (noBatch) endKernelCommand(cb);
+    else { st->segCB = cb; st->segN = fresh ? 1 : st->segN + 1; }
     // v0.70.50 (#9, Photos viewer: the picture showed for 0.5 s, then went blank): a kernel that writes an IOSurface
     // texture we hold as a copy (Core Image's YUV destinations: 2 planes, "copied: not suitable for drawing in place")
     // must copy it out to the IOSurface when the command buffer completes - only render targets and blits did.
@@ -956,7 +985,7 @@ static void dispatchCommon(id self, MTLSize groups, MTLSize tpg, NSUInteger grid
             });
         }
     }
-    os_log(gLog, "IrisXeMTL: dispatch %lu groups x %lu threads (grid %lu), %d buffers -> command %p",
+    os_log_debug(gLog, "IrisXeMTL: dispatch %lu groups x %lu threads (grid %lu), %d buffers -> command %p",
            (unsigned long)groups.width, (unsigned long)tpg.width, (unsigned long)gridX, nb, k);
 }
 static void xe_dispatchThreadgroups(id self, SEL _cmd, MTLSize groups, MTLSize tpg) {
@@ -1556,6 +1585,7 @@ static void xe_register(void) {
     if (gComputeClass) {
         class_addIvar(gComputeClass, "_xeState", sizeof(void *), 3, "^v");
         class_addMethod(gComputeClass, sel_registerName("dealloc"), (IMP)xe_computeDealloc, "v16@0:8");
+        class_addMethod(gComputeClass, sel_registerName("endEncoding"), (IMP)xe_cEndEncoding, "v16@0:8");
         class_addMethod(gComputeClass, sel_registerName("setComputePipelineState:"), (IMP)xe_setPipeline, "v24@0:8@16");
         class_addMethod(gComputeClass, sel_registerName("setBuffer:offset:atIndex:"), (IMP)xe_setBuffer, "v40@0:8@16Q24Q32");
         class_addMethod(gComputeClass, sel_registerName("setBufferOffset:atIndex:"), (IMP)xe_setBufferOffset, "v32@0:8Q16Q24");
