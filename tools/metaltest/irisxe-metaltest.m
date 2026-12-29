@@ -1523,6 +1523,8 @@ static int metalDrawTest(void) {
             { "r5_vs",    "r5_fs",      "write mask red + alpha", { 0, 0.5, 1, 1 }, 9 },
             { "r5_vs",    "r5_fs",      "drawIndexedPrimitives uint16 + baseVertex", { 0, 0, 0, 1 }, 10 },
             { "r5_vs",    "r5_fs",      "drawIndexedPrimitives uint32 strip + restart + offset", { 0, 0, 0, 1 }, 11 },
+            // v0.70.71: upside down vertices in an upside down viewport: the same picture
+            { "r5_vs",    "r5_fs",      "viewport with a negative height", { 0, 0, 0, 1 }, 12 },
         };
         const int ncases = sizeof(cases) / sizeof(cases[0]);
         int fails = 0;
@@ -1595,7 +1597,8 @@ static int metalDrawTest(void) {
                     [enc setVertexBytes:v length:sizeof(v) atIndex:0];
                 } else if (!strcmp(cases[t].vs, "r5_vs")) {
                     float v[3][8];
-                    for (int i = 0; i < 3; i++) for (int k = 0; k < 8; k++) v[i][k] = kTriB[i][k];
+                    for (int i = 0; i < 3; i++) for (int k = 0; k < 8; k++) v[i][k] = kind == 12 && k == 1 ? -kTriB[i][k] : kTriB[i][k];
+                    if (kind == 12) [enc setViewport:(MTLViewport){ 0, 64, 64, -64, 0, 1 }];
                     [enc setVertexBytes:v length:sizeof(v) atIndex:0];
                 } else {
                     [enc setVertexBytes:pos length:sizeof(pos) atIndex:0];
@@ -1650,7 +1653,7 @@ static int metalDrawTest(void) {
                                 for (int k = 0; k < 2; k++) uv[k] += q[i] / qs * (kTriB[i][k] * 0.5 + 0.5);
                             }
                             const double *cc = cases[t].clear;
-                            if (kind == 0 || kind == 4 || kind == 8 || kind == 10 || kind == 11) exp = rgba8(pc);
+                            if (kind == 0 || kind == 4 || kind == 8 || kind == 10 || kind == 11 || kind == 12) exp = rgba8(pc);
                             else if (kind == 6) {           // src = (colour.rgb, 0.5)
                                 double c[4];
                                 for (int k = 0; k < 3; k++) c[k] = pc[k] * 0.5 + cc[k] * 0.5;
