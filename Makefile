@@ -3,7 +3,7 @@
 #   IrisXeFB.kext   - display (IOGraphicsFamily)           -> installed in /Library/Extensions
 #   IrisXeAccel.kext - Metal accelerator (IOAcceleratorFamily2), milestone 1 -> /Library/Extensions
 #   IrisXeAGDC.kext  - AppleGraphicsDeviceControl for WindowServer (v0.52.0), idle until sysctl -> /Library/Extensions
-VERSION ?= 0.70.71
+VERSION ?= 0.70.74
 SDK     ?= $(shell xcrun --sdk macosx --show-sdk-path)
 KERNHDR := $(SDK)/System/Library/Frameworks/Kernel.framework/Headers
 CLANGINC := $(shell xcrun clang -print-resource-dir)/include
@@ -39,9 +39,10 @@ OBJCFLAGS := -arch x86_64 -mmacosx-version-min=13.0 -fno-objc-arc -O2 -Wall
 
 KERNELS := $(BUILD)/irisxe-kernels.metallib
 MTKDEMO := $(BUILD)/irisxe-mtkdemo
+GLTEST  := $(BUILD)/irisxe-gltest
 VTDECODE := $(BUILD)/irisxe-vtdecode
 
-all: $(CORE) $(FB) $(ACCEL) $(AGDC) $(AGDCTEST) $(MTL) $(MTLTEST) $(KERNELS) $(MTKDEMO) $(VTDECODE)
+all: $(CORE) $(FB) $(ACCEL) $(AGDC) $(AGDCTEST) $(MTL) $(MTLTEST) $(KERNELS) $(MTKDEMO) $(GLTEST) $(VTDECODE)
 
 # user-space Metal driver bundle (milestone 1 step 2) and its test tool.
 # Milestone 3c: the bundle contains our shader compiler (src/compiler), which
@@ -68,7 +69,7 @@ endif
 $(BUILD)/xe_compile.o: src/compiler/xe_compile.cpp src/compiler/*.h | $(BUILD)
 	xcrun clang++ -arch x86_64 -mmacosx-version-min=13.0 -std=c++17 -O2 -Wall -fvisibility=hidden $(LLVM_INC) -c $< -o $@
 
-$(MTL): src/metal/IrisXeMTLDriver.m src/metal/IrisXeMTLTahoe.m src/metal/IrisXeMTLTexture.inc src/metal/IrisXeMTLRender.inc src/IrisXeDrawABI.h src/compiler/xe_compile.h src/metal/Info-MTL.plist src/metal/IrisXeBuiltins.metal $(MTL_COMPILER) | $(BUILD)
+$(MTL): src/metal/IrisXeMTLDriver.m src/metal/IrisXeMTLTahoe.m src/metal/IrisXeMTLTexture.inc src/metal/IrisXeMTLRender.inc src/metal/IrisXeMTLGL.inc src/IrisXeDrawABI.h src/compiler/xe_compile.h src/metal/Info-MTL.plist src/metal/IrisXeBuiltins.metal $(MTL_COMPILER) | $(BUILD)
 	mkdir -p $@/Contents/MacOS $@/Contents/Resources
 	# v0.37.0: the driver's own shaders (generateMipmaps), compiled by our compiler at run time
 	xcrun -sdk macosx metal -c src/metal/IrisXeBuiltins.metal -o $(BUILD)/irisxe-builtins.air
@@ -97,6 +98,11 @@ $(MTKDEMO): tools/mtkdemo/irisxe-mtkdemo.m tools/mtkdemo/demo.metal | $(BUILD)
 	xcrun -sdk macosx metal -c tools/mtkdemo/demo.metal -o $(BUILD)/irisxe-mtkdemo.air
 	xcrun -sdk macosx metallib $(BUILD)/irisxe-mtkdemo.air -o $(BUILD)/irisxe-mtkdemo.metallib
 	xcrun clang $(OBJCFLAGS) -framework Foundation -framework AppKit -framework Metal -framework MetalKit -framework QuartzCore -framework IOSurface -framework IOKit tools/mtkdemo/irisxe-mtkdemo.m -o $@
+	codesign -f -s - $@
+
+# v0.70.74: hardware OpenGL test
+$(GLTEST): tools/gltest/irisxe-gltest.m | $(BUILD)
+	xcrun clang $(OBJCFLAGS) -framework Foundation -framework OpenGL -framework IOSurface $< -o $@
 	codesign -f -s - $@
 
 $(MTLTEST): tools/metaltest/irisxe-metaltest.m tools/metaltest/xe_kernels.h tools/metaltest/big_straight.inc src/IrisXeDrawTest.h src/compiler/xe_compile.h | $(BUILD)

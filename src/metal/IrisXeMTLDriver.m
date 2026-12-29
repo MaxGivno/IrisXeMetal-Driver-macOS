@@ -1522,6 +1522,7 @@ static void xe_register(void) {
         class_addMethod(gBlitClass, sel_registerName("copyFromTexture:toTexture:"), (IMP)xe_blitTexToTexAll, "v@:@@");
         class_addMethod(gBlitClass, sel_registerName("generateMipmapsForTexture:"), (IMP)xe_blitGenMips, "v@:@");
         class_addMethod(gBlitClass, sel_registerName("synchronizeResource:"), (IMP)xe_blitNop1, "v@:@");
+        class_addMethod(gBlitClass, sel_registerName("synchronizeTexture:slice:level:"), (IMP)xe_blitNop3, "v@:@QQ");   // v0.70.74: OpenGL
         addFenceNops(gBlitClass);                                                         // v0.42.0
         class_addProtocol(gBlitClass, @protocol(MTLBlitCommandEncoder));   // v0.51.15: Metal Performance Shaders checks conformsToProtocol
         objc_registerClassPair(gBlitClass);

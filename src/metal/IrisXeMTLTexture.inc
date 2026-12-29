@@ -866,6 +866,7 @@ static void xe_blitGenMips(id self, SEL _cmd, id t) {
     else os_log_error(gLog, "IrisXeMTL: generateMipmapsForTexture: no render support in this build");
 }
 static void xe_blitNop1(id self, SEL _cmd, id r) { }                  // synchronizeResource: (memory is shared)
+static void xe_blitNop3(id self, SEL _cmd, id t, NSUInteger slice, NSUInteger level) { }
 
 // ---- samplers ----
 typedef struct { id dev, label; XeSampDescU d; } XeSamp;
@@ -969,6 +970,9 @@ static NSUInteger xe_texSetPurgeable(id s, SEL c, NSUInteger state) {
     if (state >= 2 && state <= 4) x->purge = (uint8_t)state;
     return old;
 }
+// v0.70.74: OpenGL waits for a texture before the CPU touches it: the same calls on the buffer that holds it
+static void xe_texWait(id s, SEL c) { ((void (*)(id, SEL))objc_msgSend)(tex(s)->buf, c); }
+static BOOL xe_texDone(id s, SEL c) { return ((BOOL (*)(id, SEL))objc_msgSend)(tex(s)->buf, c); }
 static void addT(Class c, const char *sel, IMP imp, const char *fallback) {
     const char *t = texProtoTypes(sel_registerName(sel));
     if (!class_addMethod(c, sel_registerName(sel), imp, t ? t : fallback))
@@ -1018,6 +1022,9 @@ static void registerTextureClasses(void) {
              "v88@0:8^v16Q24{?={?=QQQ}{?=QQQ}}32Q80");
         addT(gTexClass, "getBytes:bytesPerRow:bytesPerImage:fromRegion:mipmapLevel:slice:", (IMP)xe_texGetBytesSlice,
              "v104@0:8^v16Q24Q32{?={?=QQQ}{?=QQQ}}40Q88Q96");
+        addT(gTexClass, "waitUntilComplete", (IMP)xe_texWait, "v16@0:8");              // v0.70.74
+        addT(gTexClass, "isComplete", (IMP)xe_texDone, "c16@0:8");
+        addT(gTexClass, "isWriteComplete", (IMP)xe_texDone, "c16@0:8");
         addT(gTexClass, "setPurgeableState:", (IMP)xe_texSetPurgeable, "Q24@0:8Q16");   // v0.70.48
         addT(gTexClass, "methodSignatureForSelector:", (IMP)xe_texSig, "@24@0:8:16");
         addT(gTexClass, "forwardInvocation:", (IMP)xe_texForward, "v24@0:8@16");

@@ -255,10 +255,13 @@ static id codeBuffer(id dev, const uint32_t *code, uint32_t dw) {
     memset((char *)p + dw * 4, 0, 256);
     return b;
 }
+#include "IrisXeMTLGL.inc"                              // v0.70.74: OpenGL's shaders
 static NSData *fnBitcode(id fn) {
     if (!fn || ![fn respondsToSelector:sel_registerName("bitcodeData")]) return nil;
     id bc = ((id (*)(id, SEL))objc_msgSend)(fn, sel_registerName("bitcodeData"));
-    return [bc isKindOfClass:[NSData class]] && [bc length] ? bc : nil;
+    if (![bc isKindOfClass:[NSData class]] || ![bc length]) return nil;
+    NSUInteger t = glBitcodeType(fn);                      // 1: OpenGL, 3: OpenGL ES (not supported), others: AIR
+    return t == 1 ? [glFunction(fn, bc) objectForKey:@"air"] : t == 3 ? nil : bc;
 }
 static NSString *fnName(id fn) { return fn ? ((NSString *(*)(id, SEL))objc_msgSend)(fn, sel_registerName("name")) : nil; }
 
@@ -581,8 +584,9 @@ out:
 }
 static id xe_newRPS(id self, SEL _cmd, id desc, NSError **err) { return newRenderPipeline(self, desc, err); }
 static id xe_newRPSOpts(id self, SEL _cmd, id desc, NSUInteger opts, id *refl, NSError **err) {
-    if (refl) *refl = nil;
-    return newRenderPipeline(self, desc, err);
+    id p = newRenderPipeline(self, desc, err);
+    if (refl) *refl = p ? glReflection(desc) : nil;        // v0.70.74: OpenGL pipelines only
+    return p;
 }
 static void xe_newRPSHandler(id self, SEL _cmd, id desc, void (^handler)(id, NSError *)) {
     NSError *e = nil;
@@ -593,7 +597,7 @@ static void xe_newRPSHandler(id self, SEL _cmd, id desc, void (^handler)(id, NSE
 static void xe_newRPSOptsHandler(id self, SEL _cmd, id desc, NSUInteger opts, void (^handler)(id, id, NSError *)) {
     NSError *e = nil;
     id p = newRenderPipeline(self, desc, &e);
-    if (handler) handler(p, nil, e);
+    if (handler) handler(p, p ? glReflection(desc) : nil, e);
     [p release];
 }
 static NSString *xe_lastRenderLog(id self, SEL _cmd) { return gLastRenderLog; }
@@ -1543,6 +1547,7 @@ static void xe_rSetColorStore(id self, SEL _cmd, NSUInteger store, NSUInteger id
     if (store == 2 || store == 3) st->resolveOn |= 1u << idx; else st->resolveOn &= ~(1u << idx);
 }
 static void xe_rStoreNop(id self, SEL _cmd, NSUInteger store) { }
+static void xe_rSetLineWidth(id self, SEL _cmd, float w) { }                 // v0.70.74: OpenGL; lines are 1 pixel wide
 // ---- v0.70.47: "dump" (IrisXe-Compiler word, with "trace"): after each render pass of the app, its colour attachments
 // are saved as raw files once the GPU has finished: <app's temporary folder>/irisxe-dump/NN-passP-rtK-fPF-WxH.raw
 // (sandboxed apps may write there; the log names the folder). 32 files at most per process; only the small render
@@ -1700,6 +1705,7 @@ static void registerRenderClasses(Class dev, Class encBase, Class cmdBuf) {
         addR(r, "setColorStoreActionOptions:atIndex:", (IMP)xe_rStoreNop, "v32@0:8Q16Q24");
         addR(r, "setDepthStoreAction:", (IMP)xe_rStoreNop, "v24@0:8Q16");
         addR(r, "setStencilStoreAction:", (IMP)xe_rStoreNop, "v24@0:8Q16");
+        addR(r, "setLineWidth:", (IMP)xe_rSetLineWidth, "v20@0:8f16");                                 // v0.70.74
         addFenceNops(r);                                                                  // v0.42.0
         addR(r, "setVertexAmplificationCount:viewMappings:", (IMP)xe_encAmplification, "v32@0:8Q16r^v24");
         addR(r, "methodSignatureForSelector:", (IMP)xe_renderSig, "@24@0:8:16");

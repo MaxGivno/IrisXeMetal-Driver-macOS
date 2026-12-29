@@ -30,6 +30,13 @@ void IrisXeGPUDesktopBoot(IrisXeAccelerator *accel);
 OSDefineMetaClassAndStructors(IrisXeAccelerator, IOGraphicsAccelerator2)
 
 IrisXeAccelerator *IrisXeAccelerator::sInstance = nullptr;
+// v0.70.74: sudo sysctl debug.irisxe_opengl=1 - hardware OpenGL: programs that start OpenGL after this get Apple's
+// AppleMetalOpenGLRenderer on top of our Metal driver (needs IrisXeMTLDriver 0.70.74). 0 (default): Apple's software
+// renderer, as before. Boot-arg -irisxegl starts at 1.
+static void setOpenGL(IOService *a, bool on) {
+    if (on) a->setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
+    else a->removeProperty("IOGLBundleName");
+}
 static char sCompilerSwitches[256] = {0};            // NVRAM irisxe-compiler / sysctl debug.irisxe_compiler
 
 // IOAccelTask is a concrete Apple class; its init is exported, call it directly.
@@ -127,6 +134,7 @@ bool IrisXeAccelerator::start(IOService *provider) {
         setProperty("MetalPluginName", "IrisXeMTLDriver");
         setProperty("MetalPluginClassName", "IrisXeMTLDevice");
         note("metalPlugin", true);
+        if (PE_parse_boot_argn("-irisxegl", nullptr, 0)) setOpenGL(this, true);   // v0.70.74
     }
 
     // v0.68.22: apps on the GPU for sandboxed apps. They cannot read /Library/Preferences/irisxe-apps (the apps test:
@@ -559,6 +567,20 @@ static int sysctlCompiler SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_debug, OID_AUTO, irisxe_compiler, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
             sysctlCompiler, "A", "Shader compiler switches for sandboxed apps (IrisXe-Compiler)");
+static int sysctlOpenGL SYSCTL_HANDLER_ARGS {
+    IOService *a = IrisXeAccelerator::sInstance;
+    OSObject *o = a ? a->copyProperty("IOGLBundleName") : nullptr;
+    int v = o ? 1 : 0;
+    OSSafeReleaseNULL(o);
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (!a) return ENXIO;
+    if (v < 0 || v > 1) return EINVAL;
+    setOpenGL(a, v != 0);
+    return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, irisxe_opengl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, sysctlOpenGL, "I",
+            "1: hardware OpenGL through our Metal driver, 0: Apple's software renderer");
 static bool sSysctlOn;
 void IrisXeRegisterSysctl() {
     if (sSysctlOn) return;
@@ -580,6 +602,7 @@ void IrisXeRegisterSysctl() {
     sysctl_register_oid(&sysctl__debug_irisxe_video);       // v0.69.0
     sysctl_register_oid(&sysctl__debug_irisxe_hevc);        // v0.70.32
     sysctl_register_oid(&sysctl__debug_irisxe_compiler);
+    sysctl_register_oid(&sysctl__debug_irisxe_opengl);      // v0.70.74
     sSysctlOn = true;
 }
 
