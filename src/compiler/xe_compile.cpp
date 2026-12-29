@@ -382,6 +382,15 @@ static void isUniformFalse(LLVMValueRef entry) {
             if (auto *C = llvm::dyn_cast<llvm::CallInst>(&I))
                 if (llvm::Function *callee = C->getCalledFunction())
                     if (callee->getName().starts_with("air.is_uniform")) work.push_back(C);
+    // v0.70.56: Metal also promises llvm.assume(air.is_uniform(x)). With the answer above that reads assume(false), which
+    // LLVM takes as "never runs" and turns the code after it into `unreachable` ("this kind of jump", MPS CNN kernels,
+    // #8). An assume is only a hint: kernels that ask is_uniform lose theirs.
+    if (!work.empty())
+        for (llvm::BasicBlock &B : *F)
+            for (auto it = B.begin(); it != B.end();) {
+                llvm::Instruction &I = *it++;
+                if (llvm::isa<llvm::AssumeInst>(I)) I.eraseFromParent();
+            }
     for (llvm::CallInst *C : work) {
         C->replaceAllUsesWith(llvm::Constant::getNullValue(C->getType()));
         C->eraseFromParent();
