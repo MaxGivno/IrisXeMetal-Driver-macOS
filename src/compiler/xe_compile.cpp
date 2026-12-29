@@ -4175,7 +4175,9 @@ public:
         emit(alu2(OP_MUL, s1, reg(u, UD), scal(u, 0, UD), imm(privBytes * 8, UW)));
         emit(alu2(OP_ADD, s1, reg(u, UD), scal(u, 0, UD), imm(XE_SCRATCH_MAGIC, UD)));   // + the scratch buffer
         Ctl a; a.weAll = true; a.swsb = swsbDist(1);
-        emit(alu1(OP_MOV, a, reg(l, UD), imm(0x76543210, V)));               // lane numbers
+        // a V immediate may only go to word elements (Mesa brw_eu_validate), as in the compute prologue
+        emit(alu1(OP_MOV, a, reg(t, UW), imm(0x76543210, V)));               // lane numbers as words
+        emit(alu1(OP_MOV, a, reg(l, UD), reg(t, UW)));
         emit(alu2(OP_MUL, a, reg(l, UD), reg(l, UD), imm(privBytes, UW)));
         emit(alu2(OP_ADD, a, reg(privReg, UD), reg(l, UD), scal(u, 0, UD)));   // this lane's area
         commit();
