@@ -2444,6 +2444,25 @@ public:
                 return ib && ib < 32 ? binop(OP_SHR, UD, r, immU(32 - ib), false, false) : r;
             }
         }
+        // v0.70.79: extract_bits(x, offset, bits) / insert_bits(base, insert, offset, bits); Maps' ground shader.
+        // bits is 0..32, both ends included, and an EU shift only looks at the low 5 bits: 1 << bits is done in two halves
+        if (!isFloat && ((op == "extract_bits" && n == 3) || (op == "insert_bits" && n == 4))) {
+            Val off = arg(n - 2), cnt = arg(n - 1), mask;
+            if (cnt.kind == Val::IMM) mask = immU(cnt.imm >= 32 ? ~0u : (1u << cnt.imm) - 1);
+            else {
+                Val h = binop(OP_SHR, UD, cnt, immU(1), false, false);
+                Val p = binop(OP_SHL, UD, binop(OP_SHL, UD, immU(1), h, false, false), binop(OP_ADD, D, cnt, h, true), false, false);
+                mask = binop(OP_ADD, UD, p, immU(~0u));
+            }
+            if (op == "insert_bits") {                             // base ^ ((base ^ (insert << offset)) & (mask << offset))
+                Val base = arg(0), d = binop(OP_XOR, UD, base, binop(OP_SHL, UD, arg(1), off, false, false));
+                return canon(binop(OP_XOR, UD, base, binop(OP_AND, UD, d, binop(OP_SHL, UD, mask, off, false, false))), ib);
+            }
+            Val r = binop(OP_AND, UD, binop(OP_SHR, UD, arg(0), off, false, false), mask);
+            if (!sgn) return r;
+            Val top = binop(OP_XOR, UD, mask, binop(OP_SHR, UD, mask, immU(1), false, false));      // the field's sign bit
+            return canon(binop(OP_ADD, D, binop(OP_XOR, UD, r, top), top, true), ib);
+        }
         // two-argument forms: llvm.ctlz/cttz(x, is_zero_poison), air.clz/ctz.i32(x, i1)
         if (!isFloat && n == 2 && (op == "ctlz" || op == "cttz" || op == "clz" || op == "ctz")) {
             bool lead = op == "ctlz" || op == "clz";
