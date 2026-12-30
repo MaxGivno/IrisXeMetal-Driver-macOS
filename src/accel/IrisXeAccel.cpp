@@ -529,6 +529,10 @@ static int sysctlVideo SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_debug, OID_AUTO, irisxe_video, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, sysctlVideo, "I",
             "hardware video decoding: 0 record only, 1 self-test, 2 decode + record, 3 decode");
+// v0.70.90: debug.irisxe_surfacebind=0 - WindowServer's screen images without a CPU address are not drawn in place (as before)
+int gIrisXeSurfaceBind = 1;
+SYSCTL_INT(_debug, OID_AUTO, irisxe_surfacebind, CTLFLAG_RW | CTLFLAG_LOCKED, &gIrisXeSurfaceBind, 0,
+           "draw into WindowServer's screen images that have no CPU address (protected video): 1 yes (default), 0 no");
 // v0.70.32: sudo sysctl debug.irisxe_hevc=1 - offer HEVC to VideoToolbox and RECORD its streams (never run on the GPU
 // yet: Gen12 needs translated HCP commands). 0 = not offered. Off at every boot.
 extern int IrisXeVideoHevc();
@@ -571,6 +575,7 @@ void IrisXeRegisterSysctl() {
     sysctl_register_oid(&sysctl__debug_irisxe_wsmerge);     // v0.70.19
     sysctl_register_oid(&sysctl__debug_irisxe_queue);       // v0.70.20
     sysctl_register_oid(&sysctl__debug_irisxe_fillread);    // v0.70.27
+    sysctl_register_oid(&sysctl__debug_irisxe_surfacebind); // v0.70.90
     sysctl_register_oid(&sysctl__debug_irisxe_async);       // v0.63.0
     sysctl_register_oid(&sysctl__debug_irisxe_flush);       // v0.63.1
     sysctl_register_oid(&sysctl__debug_irisxe_batch);
