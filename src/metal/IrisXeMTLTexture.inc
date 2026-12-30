@@ -491,7 +491,10 @@ static void srcCopy(XeTex *x, bool toBuffer) {
 // CPU profile). The CPU cannot change the buffer for the GPU between two draws of one encoder anyway.
 static volatile uint32_t gEncSerial = 1;
 static void iosRefresh(XeTex *x) {
-    if (x && x->ios && !x->iosDirect && !x->iosWritten) iosCopy(x, false);
+    if (x && x->ios && !x->iosDirect && !x->iosWritten) {
+        __atomic_add_fetch(&x->srcSerial, 1, __ATOMIC_ACQ_REL);    // v0.70.92: before the copy: dispatchCommon looks for writes by the GPU only
+        iosCopy(x, false);
+    }
     if (x && x->srcBuf && !x->srcWritten) {                        // v0.51.31
         static int all = -1;
         if (all < 0) all = getenv("IRISXE_SRCCOPYALL") ? 1 : 0;

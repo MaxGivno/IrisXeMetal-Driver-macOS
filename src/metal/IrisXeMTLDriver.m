@@ -764,30 +764,17 @@ static const char *texSampleText(XeTex *x) {
     if (locked) IOSurfaceUnlock(x->ios, kIOSurfaceLockReadOnly, NULL);
     return out;
 }
-// v0.70.56 (#9): true when any of the 64 sample points of a texture's first level is not zero - the CPU view of
-// what the GPU wrote. Used to catch compute kernels that write an IOSurface-backed texture without declaring it.
-static bool texSampleNonZero(XeTex *x) {
-    const uint8_t *base = NULL; size_t pitch = 0; bool locked = false;
-    if (x->ios && x->iosDirect) {
-        if (IOSurfaceLock(x->ios, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) return false;
-        locked = true;
-        bool planes = IOSurfaceGetPlaneCount(x->ios) > 0;
-        base = planes ? IOSurfaceGetBaseAddressOfPlane(x->ios, x->iosPlane) : IOSurfaceGetBaseAddress(x->ios);
-        pitch = planes ? IOSurfaceGetBytesPerRowOfPlane(x->ios, x->iosPlane) : IOSurfaceGetBytesPerRow(x->ios);
-    } else if (x->buf && !x->tiledColor) {
-        base = ((uint8_t *(*)(id, SEL))objc_msgSend)(x->buf, sel_registerName("contents"));
-        if (base) base += x->bufOff;
-        pitch = x->pitch;
+// v0.70.92: a number for what a copied IOSurface texture holds (32 x 32 sample points, as the CPU sees them). It changes
+// when the GPU writes the texture: used to catch compute kernels that write one without declaring it (#9).
+static uint64_t texSampleHash(XeTex *x) {
+    const uint8_t *base = x->buf && !x->tiledColor ? ((uint8_t *(*)(id, SEL))objc_msgSend)(x->buf, sel_registerName("contents")) : NULL;
+    if (!base || !x->width || !x->height) return 0;
+    uint64_t h = 14695981039346656037ull;
+    for (unsigned i = 0; i < 1024; i++) {
+        const uint8_t *px = base + x->bufOff + (x->height - 1) * (i / 32) / 31 * x->pitch + (x->width - 1) * (i % 32) / 31 * x->bpp;
+        for (NSUInteger b = 0; b < x->bpp; b++) h = (h ^ px[b]) * 1099511628211ull;
     }
-    if (!base || !pitch || !x->width || !x->height || x->bpp == 0) { if (locked) IOSurfaceUnlock(x->ios, kIOSurfaceLockReadOnly, NULL); return false; }
-    bool nz = false;
-    for (unsigned i = 0; i < 64 && !nz; i++) {
-        size_t yy = (x->height - 1) * (i / 8) / 7, xx = (x->width - 1) * (i % 8) / 7;
-        const uint8_t *px = base + yy * pitch + xx * x->bpp;
-        for (NSUInteger b = 0; b < x->bpp && b < 16; b++) if (px[b]) { nz = true; break; }
-    }
-    if (locked) IOSurfaceUnlock(x->ios, kIOSurfaceLockReadOnly, NULL);
-    return nz;
+    return h;
 }
 static void dispatchCommon(id self, MTLSize groups, MTLSize tpg, NSUInteger gridX, NSUInteger gridY, NSUInteger gridZ) {
     XeComputeState *st = cstate(self);
@@ -890,36 +877,31 @@ static void dispatchCommon(id self, MTLSize groups, MTLSize tpg, NSUInteger grid
     // texture we hold as a copy (Core Image's YUV destinations: 2 planes, "copied: not suitable for drawing in place")
     // must copy it out to the IOSurface when the command buffer completes - only render targets and blits did.
     // v0.70.53 (#9): also when the kernel declares the texture write / read_write (texwrite), whatever its usage says
+    // v0.70.92: and only then: a usage with ShaderWrite only says that some kernel may write it. The check below finds the rest
     uint32_t wr = (remap[XE_REMAP_N] & 0x80000000u) ? remap[XE_REMAP_N] & 0xFF : 0;
     for (int i = 0; k && i < XE_MAX_TEX; i++) {
         id t = texs[i];
         if (!t || object_getClass(t) != gTexClass) continue;
-        XeTex *x = tex(t);
-        if ((x->usage & MTLTextureUsageShaderWrite) || ((wr >> i) & 1)) markIOS(cb, t);
+        if ((wr >> i) & 1) markIOS(cb, t);
     }
     // v0.70.56 (#9, Photos viewer blank): Core Image's compute kernels write their IOSurface-backed destination
     // planes without declaring MTLTextureUsageShaderWrite or a texwrite bit, so the markIOS loop above never marks
-    // them and the surface the viewer displays stays zero-filled. Catch the undeclared writes here: after the command
-    // buffer completes, sample every bound IOSurface-backed, copied (not direct), not-yet-marked texture; if any of
-    // the 64 sample points is non-zero, copy the texture out to its surface. A texture the GPU never touched samples
-    // zero and is left alone; a source texture copies back the bytes it was copied in with (content-neutral).
+    // them and the surface the viewer displays stays zero-filled. Catch the undeclared writes here: when the command
+    // buffer completes, a copied texture that no longer holds what it held before the dispatch was written.
+    // v0.70.92: "holds anything but zeros" was the test, so every source counted as written as well and was never copied in
+    // again: HDR video (its frames come in a few surfaces, used in turn) went on showing the first frames.
     if (k && cb) {
-        NSMutableArray *cands = [NSMutableArray array];
         for (int i = 0; i < XE_MAX_TEX; i++) {
             id t = texs[i];
             if (!t || object_getClass(t) != gTexClass) continue;
             XeTex *x = tex(t);
-            if (x->ios && !x->iosDirect && !x->iosWritten) [cands addObject:t];
-        }
-        if (cands.count) {
-            [cands retain];
+            if (!x->ios || x->iosDirect || x->iosWritten) continue;
+            uint64_t before = texSampleHash(x);
+            uint32_t serial = x->srcSerial;
             ((void (*)(id, SEL, id))objc_msgSend)(cb, sel_registerName("addCompletedHandler:"), ^(id b) {
-                for (id u in cands) {
-                    XeTex *x = tex(u);
-                    if (!x || !x->ios || x->iosDirect || x->iosWritten) continue;
-                    if (texSampleNonZero(x)) { iosCopy(x, true); x->iosWritten = true; }
-                }
-                [cands release];
+                // serial changed = copied in again since (iosRefresh changes it before it copies)
+                if (x->iosWritten || texSampleHash(x) == before || __atomic_load_n(&x->srcSerial, __ATOMIC_ACQUIRE) != serial) return;
+                iosCopy(tex(t), true); x->iosWritten = true;
             });
         }
     }
