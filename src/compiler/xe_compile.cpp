@@ -3982,6 +3982,7 @@ public:
             std::string k = f.empty() ? "" : mdStr(f[0]);
             if (k == "air.position") outFields.push_back({"pos", 4});
             else if (k == "air.point_size") outFields.push_back({"psize", 1});
+            else if (k == "air.clip_distance" && stage == XE_STAGE_VERTEX) outFields.push_back({"clip", 0});
             else if (k == "air.vertex_output") outFields.push_back({"var:" + (f.size() > 1 ? mdStr(f[1]) : std::string("?")), 0});
             else if (k == "air.render_target") {
                 unsigned idx = f.size() > 1 && LLVMIsAConstantInt(f[1]) ? (unsigned)LLVMConstIntGetZExtValue(f[1]) : 0;
@@ -4276,10 +4277,12 @@ public:
             // VUE: slot 0 header (dw3 point size), slot 1 position, then the varyings
             std::vector<std::vector<Val>> slots(2, std::vector<Val>(4, immF(0.0f)));
             bool havePos = false;
+            std::vector<Val> clip;
             for (size_t i = 0; i < outFields.size(); i++) {
                 const std::string &k = outFields[i].first;
                 if (k == "pos") { slots[1] = field[i]; havePos = true; }
                 else if (k == "psize") { slots[0][3] = field[i][0]; rinfo.flags |= XE_VS_POINT_SIZE; }
+                else if (k == "clip") clip = field[i];
                 else {
                     if (rinfo.numVaryings >= XE_MAX_VARYINGS) fail("more than %d vertex outputs", XE_MAX_VARYINGS);
                     if (field[i].size() > 4) fail("vertex output with more than 4 components");
@@ -4292,6 +4295,12 @@ public:
                 }
             }
             if (!havePos) fail("vertex function without a [[position]] output");
+            if (!clip.empty()) {                                 // v0.70.83: [[clip_distance]]: the clipper reads slots 2 and 3
+                if (clip.size() > 8) fail("more than 8 clip distances");
+                rinfo.clipDistances = (uint32_t)clip.size();
+                clip.resize(8, immF(0.0f));
+                slots.insert(slots.begin() + 2, { std::vector<Val>(clip.begin(), clip.begin() + 4), std::vector<Val>(clip.begin() + 4, clip.end()) });
+            }
             rinfo.vueSlots = (uint32_t)slots.size();
             for (size_t sI = 0; sI < slots.size(); sI += 2) {
                 bool last = sI + 2 >= slots.size();

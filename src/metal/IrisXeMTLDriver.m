@@ -419,6 +419,30 @@ static bool regCopyString(CFStringRef key, char *out, size_t outLen) {
     rel(svc);
     return ok;
 }
+// v0.70.83: does the running IrisXeCore test clip distances? It says so on the PCI device, the accelerator's parent. An
+// older one refuses every draw with a clipMask, so there the distances are written but not tested.
+static bool coreClipsDistances(void) {
+    static bool yes;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
+        if (!h) return;
+        CFMutableDictionaryRef (*match)(const char *) = (CFMutableDictionaryRef (*)(const char *))dlsym(h, "IOServiceMatching");
+        uint32_t (*get)(mach_port_t, CFDictionaryRef) = (uint32_t (*)(mach_port_t, CFDictionaryRef))dlsym(h, "IOServiceGetMatchingService");
+        CFTypeRef (*search)(uint32_t, const char *, CFStringRef, CFAllocatorRef, uint32_t) =
+            (CFTypeRef (*)(uint32_t, const char *, CFStringRef, CFAllocatorRef, uint32_t))dlsym(h, "IORegistryEntrySearchCFProperty");
+        kern_return_t (*rel)(uint32_t) = (kern_return_t (*)(uint32_t))dlsym(h, "IOObjectRelease");
+        if (!match || !get || !search || !rel) return;
+        CFMutableDictionaryRef m = match("IrisXeAccelerator");
+        uint32_t svc = m ? get(0, m) : 0;                    // consumes m
+        if (!svc) return;
+        CFTypeRef v = search(svc, "IOService", CFSTR("IrisXe-ClipDistances"), kCFAllocatorDefault, 3);   // recursively, parents
+        if (v) { yes = true; CFRelease(v); }
+        rel(svc);
+        os_log(gLog, "IrisXeMTL: clip distances are %{public}@", yes ? @"tested" : @"written but not tested: IrisXeCore is older");
+    });
+    return yes;
+}
 static uint64_t xeCompilerSwitches(void) {
     static uint64_t sw;
     static dispatch_once_t once;

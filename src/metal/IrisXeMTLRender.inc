@@ -434,6 +434,7 @@ static id newRenderPipeline(id dev, id desc, NSError **err) {
             unsigned j = 0;
             while (j < p->vi.numVaryings && strcmp(p->vi.varyingName[j], p->fi.varyingName[k])) j++;
             if (j == p->vi.numVaryings) { msg = [NSString stringWithFormat:@"fragment input %s is not a vertex output", p->fi.varyingName[k]]; goto out; }
+            if (p->vi.clipDistances) j += 2;                          // v0.70.83: the clip distances come first
             p->swiz[k] = j; if (j > maxSrc) maxSrc = j;
             if (p->fi.varyingInterp[k] == XE_INTERP_FLAT) p->constInterp |= 1u << k;
         }
@@ -1214,6 +1215,7 @@ static void drawWith(id cb, XeRState *st, NSUInteger prim, NSUInteger start, NSU
         d->vsVA = bufVA(p->vsBuf, 0); d->psVA = bufVA(p->psBuf, 0);
         d->vsDW = p->vsDW; d->psDW = p->psDW;
         res[nres++] = p->vsBuf; res[nres++] = p->psBuf;
+        if (p->vi.clipDistances && coreClipsDistances()) d->clipMask = (1u << p->vi.clipDistances) - 1;   // v0.70.83
         d->vsGrf = p->vi.grfStart; d->vsReadLen = p->vi.urbReadLength; d->vsPush = p->vi.pushRegs;
         d->psGrf = p->fi.grfStart; d->psPush = p->fi.pushRegs;
         d->numAttr = p->fi.numVaryings; d->sbeReadLen = p->sbeReadLen; d->constInterp = p->constInterp;
