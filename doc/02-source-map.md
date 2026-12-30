@@ -72,6 +72,13 @@ Line counts are approximate (v0.70.53).
 | `IrisXeBuiltins.metal` | 30 | Small built-in shaders |
 | `Info-MTL.plist` | 24 | Bundle plist |
 
+## `src/va/` - IrisXeVADriver.bundle
+
+| File | Lines | What it does |
+|---|---:|---|
+| `IrisXeVADriver.c` | 84 | Layer over Apple's Ice Lake video driver: filters on their own fail (VideoToolbox copies with Metal / CPU), encoders are not listed |
+| `Info-VA.plist` | 22 | Bundle plist |
+
 ## `src/compiler/` - the shader compiler (`libIrisXeCompiler.dylib`, inside the bundle)
 
 | File | Lines | What it does |

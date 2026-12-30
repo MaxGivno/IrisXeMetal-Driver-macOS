@@ -6,7 +6,7 @@ comes next. They match **v0.70.55** (15 December 2026).
 
 | Page | What it covers |
 |---|---|
-| [01 - Overview](01-overview.md) | The five parts of the driver, how they talk to each other, what happens at boot |
+| [01 - Overview](01-overview.md) | The six parts of the driver, how they talk to each other, what happens at boot |
 | [02 - Source map](02-source-map.md) | Every folder and file of the repository and what it is for |
 | [03 - Kernel side](03-kernel-side.md) | IrisXeCore (GPU engines, memory, power), IrisXeFB (panel), IrisXeAccel (accelerator, display pipe, video), IrisXeAGDC |
 | [04 - Metal driver and shader compiler](04-metal-and-compiler.md) | The Metal bundle, which apps use it, and the compiler from Metal shaders (AIR) to Iris Xe machine code |

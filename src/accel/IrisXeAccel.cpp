@@ -541,6 +541,19 @@ static int sysctlHevc SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_debug, OID_AUTO, irisxe_hevc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, sysctlHevc, "I",
             "HEVC decoding: 0 not offered, 1 offered + record only (nothing runs on the GPU)");
+// v0.70.87: debug.irisxe_vadriver=0 - programs started afterwards load Apple's Ice Lake video driver directly, as before
+extern int IrisXeVideoDriver();
+extern void IrisXeVideoSetDriver(int own);
+static int sysctlVADriver SYSCTL_HANDLER_ARGS {
+    int v = IrisXeVideoDriver();
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (v < 0 || v > 1 || IrisXeVideoDriver() < 0) return EINVAL;
+    IrisXeVideoSetDriver(v);
+    return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, irisxe_vadriver, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, sysctlVADriver, "I",
+            "video driver: 1 IrisXeVADriver.bundle (default), 0 Apple's Ice Lake driver with everything it lists, -1 hardware video off");
 // Shader compiler switches exposed on IrisXeAccelerator (IrisXe-Compiler) so sandboxed apps
 // (Safari, Calendar) can read them without hitting /Library/Preferences/irisxe-compiler.
 static int sysctlCompiler SYSCTL_HANDLER_ARGS {
@@ -579,6 +592,7 @@ void IrisXeRegisterSysctl() {
     sysctl_register_oid(&sysctl__debug_irisxe_vcstest);     // v0.67.0
     sysctl_register_oid(&sysctl__debug_irisxe_video);       // v0.69.0
     sysctl_register_oid(&sysctl__debug_irisxe_hevc);        // v0.70.32
+    sysctl_register_oid(&sysctl__debug_irisxe_vadriver);    // v0.70.87
     sysctl_register_oid(&sysctl__debug_irisxe_compiler);
     sSysctlOn = true;
 }

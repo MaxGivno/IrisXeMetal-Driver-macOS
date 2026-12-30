@@ -3,7 +3,7 @@
 #   IrisXeFB.kext   - display (IOGraphicsFamily)           -> installed in /Library/Extensions
 #   IrisXeAccel.kext - Metal accelerator (IOAcceleratorFamily2), milestone 1 -> /Library/Extensions
 #   IrisXeAGDC.kext  - AppleGraphicsDeviceControl for WindowServer (v0.52.0), idle until sysctl -> /Library/Extensions
-VERSION ?= 0.70.56
+VERSION ?= 0.70.87
 SDK     ?= $(shell xcrun --sdk macosx --show-sdk-path)
 KERNHDR := $(SDK)/System/Library/Frameworks/Kernel.framework/Headers
 CLANGINC := $(shell xcrun clang -print-resource-dir)/include
@@ -37,11 +37,12 @@ MTL     := $(BUILD)/IrisXeMTLDriver.bundle
 MTLTEST := $(BUILD)/irisxe-metaltest
 OBJCFLAGS := -arch x86_64 -mmacosx-version-min=13.0 -fno-objc-arc -O2 -Wall
 
+VADRIVER := $(BUILD)/IrisXeVADriver.bundle
 KERNELS := $(BUILD)/irisxe-kernels.metallib
 MTKDEMO := $(BUILD)/irisxe-mtkdemo
 VTDECODE := $(BUILD)/irisxe-vtdecode
 
-all: $(CORE) $(FB) $(ACCEL) $(AGDC) $(AGDCTEST) $(MTL) $(MTLTEST) $(KERNELS) $(MTKDEMO) $(VTDECODE)
+all: $(CORE) $(FB) $(ACCEL) $(AGDC) $(AGDCTEST) $(MTL) $(VADRIVER) $(MTLTEST) $(KERNELS) $(MTKDEMO) $(VTDECODE)
 
 # user-space Metal driver bundle (milestone 1 step 2) and its test tool.
 # Milestone 3c: the bundle contains our shader compiler (src/compiler), which
@@ -82,6 +83,14 @@ ifneq ($(LLVM_OK),)
 	codesign -f -s - $(MTL_COMPILER_DYLIB)
 endif
 	sed 's/__VERSION__/$(VERSION)/g' src/metal/Info-MTL.plist > $@/Contents/Info.plist
+	plutil -lint $@/Contents/Info.plist
+	codesign -f -s - $@
+
+# v0.70.87: the video driver VideoToolbox loads (Apple's Ice Lake one, without the functions our GPU cannot run)
+$(VADRIVER): src/va/IrisXeVADriver.c src/va/Info-VA.plist | $(BUILD)
+	mkdir -p $@/Contents/MacOS
+	xcrun clang -arch x86_64 -mmacosx-version-min=13.0 -O2 -Wall -fvisibility=hidden -bundle src/va/IrisXeVADriver.c -o $@/Contents/MacOS/IrisXeVADriver
+	sed 's/__VERSION__/$(VERSION)/g' src/va/Info-VA.plist > $@/Contents/Info.plist
 	plutil -lint $@/Contents/Info.plist
 	codesign -f -s - $@
 
