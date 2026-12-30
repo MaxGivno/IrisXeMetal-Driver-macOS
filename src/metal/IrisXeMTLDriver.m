@@ -104,7 +104,14 @@ static id xe_initWithAcceleratorPort(id self, SEL _cmd, uint32_t port) {
     return r;
 }
 
-static NSString *xe_name(id self, SEL _cmd)        { return XE_NAME; }
+// WindowServer gives full-screen video to AppleGVACore when the device's name contains "Intel": it is scaled on the
+// VEBox of Apple's supported Intel GPUs, which this driver does not run (black screen, or an assert in WindowServer).
+// On every other GPU WindowServer draws the video through Metal, so in that process the name leaves "Intel" out.
+static NSString *xe_name(id self, SEL _cmd) {
+    static int inWS = -1;
+    if (inWS < 0) inWS = getprogname() && !strcmp(getprogname(), "WindowServer");
+    return inWS ? @"Iris Xe Graphics (IrisXe)" : XE_NAME;
+}
 static NSString *xe_vendorName(id self, SEL _cmd)  { return @"Intel"; }
 static NSString *xe_familyName(id self, SEL _cmd)  { return @"Iris Xe"; }
 static NSString *xe_productName(id self, SEL _cmd) { return @"Iris Xe Graphics (IrisXe)"; }
