@@ -8,7 +8,7 @@ How the driver works, its source and where it stands: [doc/](doc/README.md). Wha
 
 ## Progress
 
-Rough estimates, updated with each build (v0.70.69):
+Rough estimates, updated with each build (v0.70.72):
 
 ```
 Display (panel, HiDPI, EDID)       ████████████████████ 100%
@@ -159,11 +159,12 @@ Useful extras:
 On the 3456×2160 SDC 4150 ATNA56XG04-0 in SDR, pause any software dimmer
 before testing. With the display awake, `sudo sysctl debug.irisxe_oledbl=1`
 connects the normal brightness slider to the Intel TCON AUX target (128–400).
-This trial preserves PWM handling and changes only bit 4 in DPCD 0x344.
+It works with the backlight PWM on or off in the firmware (off: the handler says
+`AUX only`, the brightness goes only over AUX). Only bit 4 in DPCD 0x344 changes.
 Check `IrisXe-OLEDBrightness` and the physical panel. Readback alone cannot
 confirm a change in light output. The switch starts off. Set it to 0 to
-restore both original registers before ending the test. Sleep also requests
-restoration and disarms the trial. A readback of 2 means restoration is
+restore both original registers before ending the test. Display sleep restores
+them too; after the wake the slider's level is set again. A readback of 2 means restoration is
 pending. Stop testing and check the log before retrying 0 with the panel on.
 
 ## Troubleshooting
