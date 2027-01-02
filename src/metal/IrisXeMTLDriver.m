@@ -104,7 +104,14 @@ static id xe_initWithAcceleratorPort(id self, SEL _cmd, uint32_t port) {
     return r;
 }
 
-static NSString *xe_name(id self, SEL _cmd)        { return XE_NAME; }
+// WindowServer gives full-screen video to AppleGVACore when the device's name contains "Intel": it is scaled on the
+// VEBox of Apple's supported Intel GPUs, which this driver does not run (black screen, or an assert in WindowServer).
+// On every other GPU WindowServer draws the video through Metal, so in that process the name leaves "Intel" out.
+static NSString *xe_name(id self, SEL _cmd) {
+    static int inWS = -1;
+    if (inWS < 0) inWS = getprogname() && !strcmp(getprogname(), "WindowServer");
+    return inWS ? @"Iris Xe Graphics (IrisXe)" : XE_NAME;
+}
 static NSString *xe_vendorName(id self, SEL _cmd)  { return @"Intel"; }
 static NSString *xe_familyName(id self, SEL _cmd)  { return @"Iris Xe"; }
 static NSString *xe_productName(id self, SEL _cmd) { return @"Iris Xe Graphics (IrisXe)"; }
@@ -418,6 +425,30 @@ static bool regCopyString(CFStringRef key, char *out, size_t outLen) {
     if (v) CFRelease(v);
     rel(svc);
     return ok;
+}
+// v0.70.83: does the running IrisXeCore test clip distances? It says so on the PCI device, the accelerator's parent. An
+// older one refuses every draw with a clipMask, so there the distances are written but not tested.
+static bool coreClipsDistances(void) {
+    static bool yes;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
+        if (!h) return;
+        CFMutableDictionaryRef (*match)(const char *) = (CFMutableDictionaryRef (*)(const char *))dlsym(h, "IOServiceMatching");
+        uint32_t (*get)(mach_port_t, CFDictionaryRef) = (uint32_t (*)(mach_port_t, CFDictionaryRef))dlsym(h, "IOServiceGetMatchingService");
+        CFTypeRef (*search)(uint32_t, const char *, CFStringRef, CFAllocatorRef, uint32_t) =
+            (CFTypeRef (*)(uint32_t, const char *, CFStringRef, CFAllocatorRef, uint32_t))dlsym(h, "IORegistryEntrySearchCFProperty");
+        kern_return_t (*rel)(uint32_t) = (kern_return_t (*)(uint32_t))dlsym(h, "IOObjectRelease");
+        if (!match || !get || !search || !rel) return;
+        CFMutableDictionaryRef m = match("IrisXeAccelerator");
+        uint32_t svc = m ? get(0, m) : 0;                    // consumes m
+        if (!svc) return;
+        CFTypeRef v = search(svc, "IOService", CFSTR("IrisXe-ClipDistances"), kCFAllocatorDefault, 3);   // recursively, parents
+        if (v) { yes = true; CFRelease(v); }
+        rel(svc);
+        os_log(gLog, "IrisXeMTL: clip distances are %{public}@", yes ? @"tested" : @"written but not tested: IrisXeCore is older");
+    });
+    return yes;
 }
 static uint64_t xeCompilerSwitches(void) {
     static uint64_t sw;
@@ -1172,6 +1203,51 @@ static void addFenceNops(Class c) {
 
 
 #include "IrisXeMTLRender.inc"                         // milestone 5c: render pipelines + encoders
+
+// ---- v0.70.69: arguments of visible / stitchable functions ----
+// Metal has no arguments in the library for these: -[MTLFunction arguments] asks [device compiler] to describe the
+// function. The base class answers nil, so the list was empty, and Core Image writes through a NULL pointer when it
+// makes a kernel from source text (CIKernelReflection::consolidate: Preview, Photo Booth, Phone).
+// Metal's own MTLCompiler can describe a function without the GPU's compiler: "simulatorDummyPlugin" is a name its
+// service knows, nothing is loaded from disk. Only this one call goes to it; every other call to our object is logged
+// and returns 0 (xe_texForward), as before with nil, so it never makes pipelines for us.
+static Class gReflectClass;
+static const char kXeReflect, kXeReflectReal;
+static void xe_reflection(id self, SEL _cmd, id fn, NSUInteger opts, BOOL sync, void (^handler)(NSUInteger, id, NSString *)) {
+    id real = objc_getAssociatedObject(self, &kXeReflectReal);
+    ((void (*)(id, SEL, id, NSUInteger, BOOL, id))objc_msgSend)(real, _cmd, fn, opts, sync, ^(NSUInteger err, id data, NSString *msg) {
+        // Metal's handler reads the data without looking at the error
+        if (!err && data) handler(err, data, msg);
+        else os_log_error(gLog, "IrisXeMTL: no function description from Metal's compiler: error %lu %{public}@", (unsigned long)err, msg);
+    });
+}
+static id xe_compiler(id self, SEL _cmd) {
+    @synchronized (self) {
+        id c = objc_getAssociatedObject(self, &kXeReflect);
+        SEL init = sel_registerName("initWithTargetData:cacheUUID:pluginPath:device:compilerFlags:");
+        Class mc = objc_getClass("MTLCompiler");
+        if (c || !gReflectClass || !class_getInstanceMethod(mc, init)) return c;
+        static const uint8_t none[64], uuid[32] = "IrisXe function descriptions 1";
+        dispatch_data_t td = dispatch_data_create(none, sizeof(none), NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+        id real = ((id (*)(id, SEL, id, const void *, id, id, NSUInteger))objc_msgSend)([mc alloc], init, td, uuid, @"simulatorDummyPlugin", self, 0);
+        dispatch_release(td);
+        if (!real) return nil;
+        // both live as long as the process: MTLCompiler's dealloc uses the device, which may be half gone by then
+        c = [[gReflectClass alloc] init];
+        objc_setAssociatedObject(c, &kXeReflectReal, real, OBJC_ASSOCIATION_ASSIGN);
+        objc_setAssociatedObject(self, &kXeReflect, c, OBJC_ASSOCIATION_ASSIGN);
+        return c;
+    }
+}
+static void registerReflectClass(void) {
+    gReflectClass = objc_allocateClassPair([NSObject class], "IrisXeMTLFunctionReflection", 0);
+    if (!gReflectClass) return;
+    class_addMethod(gReflectClass, sel_registerName("reflectionWithFunction:options:sync:completionHandler:"), (IMP)xe_reflection, "v44@0:8@16Q24c32@?36");
+    class_addMethod(gReflectClass, sel_registerName("methodSignatureForSelector:"), (IMP)xe_texSig, "@24@0:8:16");
+    class_addMethod(gReflectClass, sel_registerName("forwardInvocation:"), (IMP)xe_texForward, "v24@0:8@16");
+    objc_registerClassPair(gReflectClass);
+}
+
 static bool bootArg(const char *arg) {
     char buf[1024] = ""; size_t len = sizeof(buf) - 1;
     if (sysctlbyname("kern.bootargs", buf, &len, NULL, 0) != 0) return false;
@@ -1453,6 +1529,8 @@ static void xe_register(void) {
     add(c, "minimumTextureBufferAlignmentForPixelFormat:", (IMP)xe_align64, "Q24@0:8Q16");   // textures on buffers
     add(c, "newSamplerStateWithDescriptor:", (IMP)xe_newSampler, "@24@0:8@16");
     registerHeapClass(c);                                                                 // v0.42.0
+    registerReflectClass();
+    add(c, "compiler", (IMP)xe_compiler, "@16@0:8");                                      // v0.70.69
     add(c, "newBinaryArchiveWithDescriptor:error:", (IMP)xe_newBinaryArchive, "@32@0:8@16^@24");
     add(c, "supportsSampleCount:", (IMP)xe_supportsSampleCount, "c24@0:8Q16");
     add(c, "supportsFamily:", (IMP)xe_supportsFamily, "c24@0:8q16");                       // v0.51.6

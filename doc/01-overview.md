@@ -1,6 +1,6 @@
 # 01 - Overview
 
-## The five parts
+## The six parts
 
 | Part | Built from | Installed to | Job |
 |---|---|---|---|
@@ -9,6 +9,7 @@
 | `IrisXeAccel.kext` | `src/accel/*` | `/Library/Extensions` | Apple's accelerator family (`IOAcceleratorFamily2`) for our GPU: GPU memory, command buffers, contexts, the display pipe (the GPU-drawn desktop), hardware video decoding |
 | `IrisXeAGDC.kext` | `src/agdc/*` | `/Library/Extensions` | A stand-in for AppleGraphicsDeviceControl, which WindowServer needs before it draws the desktop on the GPU |
 | `IrisXeMTLDriver.bundle` | `src/metal/*`, `src/compiler/*` | `/Library/GPUBundles` | The user-space Metal driver loaded into apps and WindowServer, with our shader compiler (`libIrisXeCompiler.dylib`) |
+| `IrisXeVADriver.bundle` | `src/va/*` | `/Library/GPUBundles` | The video driver VideoToolbox loads: a thin layer over Apple's Ice Lake driver that leaves out what does not run on this GPU |
 
 ## Why IrisXeCore is loaded by OpenCore
 
