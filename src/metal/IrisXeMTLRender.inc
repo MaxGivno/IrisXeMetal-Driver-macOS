@@ -1290,20 +1290,21 @@ static void drawWith(id cb, XeRState *st, NSUInteger prim, NSUInteger start, NSU
             float gy0 = ((ry0 + ry1) / 2 - 16384.0f - m31) / m11, gy1 = ((ry0 + ry1) / 2 + 16384.0f - m31) / m11;
             g[0] = fminf(gx0, gx1); g[1] = fmaxf(gx0, gx1); g[2] = fminf(gy0, gy1); g[3] = fmaxf(gy0, gy1);
         }
-        float xmin = (float)fmax(v.originX, 0), ymin = (float)fmax(v.originY, 0);
-        float xmax = (float)fmin(v.originX + v.width, st->width) - 1, ymax = (float)fmin(v.originY + v.height, st->height) - 1;
+        // v0.70.71: width / height may be negative (a flipped picture: OpenGL's renderer does it for every draw)
+        float xmin = (float)fmax(fmin(v.originX, v.originX + v.width), 0), ymin = (float)fmax(fmin(v.originY, v.originY + v.height), 0);
+        float xmax = (float)fmin(fmax(v.originX, v.originX + v.width), st->width) - 1, ymax = (float)fmin(fmax(v.originY, v.originY + v.height), st->height) - 1;
         uint32_t vp[14] = { fbits(m00), fbits(m11), fbits(m22), fbits(m30), fbits(m31), fbits(m32),
                             fbits(g[0]), fbits(g[1]), fbits(g[2]), fbits(g[3]),
                             fbits(xmin), fbits(xmax), fbits(ymin), fbits(ymax) };
         memcpy(d->vp, vp, sizeof(vp));
         d->cull = st->cull == MTLCullModeFront ? 2 : st->cull == MTLCullModeBack ? 3 : 1;
-        // v0.70.48: Metal's winding is counted with y pointing up (its normalized device coordinates); the GPU counts it
-        // on screen, after our viewport has turned y upside down (m11 < 0), so the order is the other way round there.
-        // Until v0.70.47 this was mapped directly (as anv does for Vulkan, whose y already points down): front_facing
-        // and culling were swapped. RenderBox counts the inside of a shape with front_facing (path_interior: +1 / -1),
-        // so the popover and menu backgrounds of Safari, Calendar and the Dock lost their fill (issue #8; the test word
-        // "flipface" brought it back in Safari and the Dock menu). "flipface" now swaps back to the old mapping.
-        d->frontCCW = st->winding == MTLWindingCounterClockwise ? 0 : 1;
+        // v0.70.80: Metal's winding is the order seen on screen, which is what the GPU counts: mapped directly, as before
+        // v0.70.48. Swapped, a program that culls loses its front faces: Maps drew no roads, buildings or parks.
+        // Kept from v0.70.48: a shader that reads front_facing, drawn without culling, gets the swapped order. RenderBox
+        // counts the inside of a shape that way (path_interior: +1 / -1), and the popover and menu backgrounds of Safari,
+        // Calendar and the Dock had no fill without it (issue #8). Why it needs that is not understood yet.
+        d->frontCCW = st->winding == MTLWindingCounterClockwise;
+        if ((p->fi.flags & XE_FS_FRONTFACING) && st->cull == MTLCullModeNone) d->frontCCW ^= 1;
         if (xeCompilerSwitches() & 0x400) d->frontCCW ^= 1;      // test "flipface": front and back swapped
         d->fillLines = st->fill == MTLTriangleFillModeLines;
         d->topology = topo[prim];

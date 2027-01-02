@@ -75,6 +75,8 @@ class Sim:
             t = bits(w, 43, 40); isimm = bits(w, 46, 46)
             if isimm:
                 v = bits(w, 127, 96)
+                if t == 4 and bits(w, 39, 36) not in (UW, W):
+                    raise RuntimeError('V immediate into a destination that is not words')
                 if t == 4 and bits(w, 39, 36) in (UW, W):          # V: 8 x 4-bit signed
                     return sx((v >> (4 * lane)) & 0xf, 4)
                 return self.immval(v, t)
