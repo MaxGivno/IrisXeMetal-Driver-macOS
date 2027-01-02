@@ -2229,7 +2229,7 @@ int IrisXeProbe::mtlCheckDraw(const XeDrawDesc *d) {
             if (b.enable > 1 || b.src > 14 || b.dst > 14 || b.srcA > 14 || b.dstA > 14 || b.op > 4 || b.opA > 4 || b.writeMask > 15) return -8;
         }
         if (d->scissor[0] > 16384 || d->scissor[1] > 16384 || d->scissor[2] > 16384 || d->scissor[3] > 16384) return -8;
-        if (d->ibType > 2 || d->pad) return -8;
+        if (d->ibType > 2 || d->clipMask > 255) return -8;
         if (d->ibType) {
             UInt32 isz = d->ibType == 1 ? 2 : 4;
             if (!d->ibSize || (d->ibVA & (isz - 1)) || !inSpace(d->ibVA, d->ibSize) || d->vertexStart) return -8;
@@ -2477,6 +2477,10 @@ int IrisXeProbe::mtlBuildDraw(const XeDrawDesc *d, volatile UInt32 *base, UInt32
         }
         DP(t, 0, RD_CLIP_NONPERSP, d->nonPersp ? 1 : 0);
         DP(t, 0, RD_CLIP_XYTEST, d->topology >= 4 && !d->fillLines ? 1 : 0);
+        if (d->clipMask) {                                     // v0.70.83: [[clip_distance]]: VUE slots 2 and 3
+            DP(t, 0, RD_CLIP_UCDFORCE, 1);
+            DP(t, 0, RD_CLIP_UCDMASK, d->clipMask & 0xFF);
+        }
         DP(t, 0, RD_RASTER_CULL, d->cull);
         DP(t, 0, RD_RASTER_FRONTCCW, d->frontCCW ? 1 : 0);
         if (d->fillLines) { DP(t, 0, RD_RASTER_FILLF, 1); DP(t, 0, RD_RASTER_FILLB, 1); }
