@@ -70,6 +70,7 @@ public:
                      UInt64 codeVA = 0, UInt32 ntex = 0, const struct XeTexDesc *tex = nullptr,
                      UInt32 nsamp = 0, const struct XeSampDesc *samp = nullptr,
                      const UInt32 *tpgHD = nullptr, const UInt32 *gridYZ = nullptr);   // v0.51.17 (ABI 8)
+    int  coreComputes(struct XeSpaceArgs *d, UInt32 count, UInt32 timeoutMS);          // v0.70.76 (ABI 13)
     int  coreScan(struct XeScanArgs *a);          // v0.59.0: result (0 ok), -2 = IrisXeCore too old
     int  coreABI();                               // v0.58.7: IrisXeCore's IRISXE_SPACE_ABI, 0 = unknown (not cached)
     bool highVA() const { return fHighVA; }       // v0.58.7: tasks get GPU VA 1..4 GB

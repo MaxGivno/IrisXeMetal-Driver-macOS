@@ -48,6 +48,7 @@ class Sim:
         self.arrived = False                            # sent its barrier message, not yet past sync.bar
         self.sr0 = 0                                    # state register: hardware thread id fields
         self.tex = {}                                   # milestone 4: binding table index -> Tex
+        self.urb = {}                                   # 4 * VUE slot + component -> 8 lanes
         self.samp = {}                                  # sampler index -> dict(min, mag, addr, normalized)
         self.grf = bytearray(128 * 32)
         self.flag = [[False] * 8, [False] * 8]          # f0.0, f1.0 (we only use .0 subregs)
@@ -74,6 +75,8 @@ class Sim:
             t = bits(w, 43, 40); isimm = bits(w, 46, 46)
             if isimm:
                 v = bits(w, 127, 96)
+                if t == 4 and bits(w, 39, 36) not in (UW, W):
+                    raise RuntimeError('V immediate into a destination that is not words')
                 if t == 4 and bits(w, 39, 36) in (UW, W):          # V: 8 x 4-bit signed
                     return sx((v >> (4 * lane)) & 0xf, 4)
                 return self.immval(v, t)
@@ -221,6 +224,10 @@ class Sim:
                        (bits(w, 121, 113) << 11) | bits(w, 91, 81)
                 sfid = bits(w, 95, 92); mtype = (desc >> 14) & 0x1f; ctrl = (desc >> 8) & 0x3f
                 bti = desc & 0xff
+                if sfid == 6:                                        # URB write (vertex outputs): slot -> register -> 8 lanes
+                    for k in range(bits(w, 103, 99)): self.urb[((desc >> 4) & 0x7ff) * 4 + k] = [self.rd(s1 + k, 4 * l, UD) for l in range(8)]
+                    if bits(w, 34, 34): break
+                    pc += 1; continue
                 if sfid == 3:                                        # gateway: barrier message
                     if (desc & 7) != 4 or not weall: raise RuntimeError('gateway message %#x' % desc)
                     if self.rd(s0, 8, UD) != (self.rd(0, 8, UD) & 0x7f000000): raise RuntimeError('barrier id not from g0.2')

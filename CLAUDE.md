@@ -7,6 +7,7 @@ macOS driver for Intel Tiger Lake Iris Xe (`8086:9a49`, Gen12 / Xe-LP) on Hackin
 - `src/IrisXeFB.cpp` – IOFramebuffer for the eDP panel: inherits the firmware's mode, backlight, eDP link (re)training after sleep.
 - `src/accel/` – IOAcceleratorFamily2 subclasses (IrisXeAccel): contexts, command buffers, display pipe, video (`IrisXeVideo.cpp`: Apple's Gen11 VA driver commands run on VCS0, CodecHAL patch tokens resolved here).
 - `src/IrisXeGPU.cpp` – 3D draw path: per-draw template `kDrawCmds` (369 dwords), state slots, lean levels.
+- `src/va/` – the video driver bundle (`IrisXeVADriver.c`): a thin layer over Apple's Ice Lake VA driver.
 - `src/metal/` – the Metal driver bundle (`IrisXeMTLDriver.m`, app allow-list); `src/compiler/` – its shader compiler (LLVM AIR → Gen12 EU). `src/agdc/` – AppleGraphicsDeviceControl stand-in.
 - `tools/` – test programs (`irisxe-vtdecode`, metal tests) and link checks. `scripts/` – install and test scripts.
 

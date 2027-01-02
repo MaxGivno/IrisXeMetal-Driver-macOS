@@ -32,7 +32,9 @@ int irisxe_compile_air(const void *bitcode, size_t len, const char *function,
 //            constants there and the vertex data after them), URB Entry Read
 //            Length = urbReadLength, offset 0.
 //            Output VUE: slot 0 header (dw3 = point size), slot 1 position,
-//            slot 2 + k = varying k. vueSlots slots in all.
+//            slot 2 + k = varying k. vueSlots slots in all. v0.70.83: with
+//            clipDistances > 0 slots 2 and 3 are the 8 clip distances and
+//            varying k is slot 4 + k.
 //  fragment: g0, g1, perspective barycentrics (2 registers, if flags & PERSP),
 //            linear barycentrics (2, if flags & LINEAR), then [push constants],
 //            then attribute setup data (2 registers per varying): 3DSTATE_PS
@@ -90,6 +92,7 @@ struct XeShaderInfo {
     // v0.68.26: buffer slots the GPU sees are 0..15; a used [[buffer(16..30)]] (Dawn / Chromium put their uniforms at
     // buffer 30) goes into a free slot: bufSrc[slot] = Metal buffer index + 1 (0 = the slot's own index)
     uint8_t  bufSrc[16];
+    uint32_t clipDistances;                // v0.70.83: vertex: [[clip_distance]] values written (0..8)
 };
 #define XE_SCRATCH_MAGIC 0x5CA7C4D1u
 #define XE_SCRATCH_IDS   4096

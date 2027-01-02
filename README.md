@@ -61,6 +61,7 @@ flowchart TD
 | `IrisXeAccel.kext` | Makes the GPU usable by Metal and video; shows the desktop on the panel | `/Library/Extensions` |
 | `IrisXeAGDC.kext` | Display control that WindowServer needs for the GPU desktop | `/Library/Extensions` |
 | `IrisXeMTLDriver.bundle` | The Metal driver and shader compiler apps load | `/Library/GPUBundles` |
+| `IrisXeVADriver.bundle` | The video driver VideoToolbox loads: Apple's Ice Lake driver, limited to what runs on this GPU (decoding) | `/Library/GPUBundles` |
 
 ## Install
 
@@ -159,11 +160,12 @@ Useful extras:
 On the 3456×2160 SDC 4150 ATNA56XG04-0 in SDR, pause any software dimmer
 before testing. With the display awake, `sudo sysctl debug.irisxe_oledbl=1`
 connects the normal brightness slider to the Intel TCON AUX target (128–400).
-This trial preserves PWM handling and changes only bit 4 in DPCD 0x344.
+It works with the backlight PWM on or off in the firmware (off: the handler says
+`AUX only`, the brightness goes only over AUX). Only bit 4 in DPCD 0x344 changes.
 Check `IrisXe-OLEDBrightness` and the physical panel. Readback alone cannot
 confirm a change in light output. The switch starts off. Set it to 0 to
-restore both original registers before ending the test. Sleep also requests
-restoration and disarms the trial. A readback of 2 means restoration is
+restore both original registers before ending the test. Display sleep restores
+them too; after the wake the slider's level is set again. A readback of 2 means restoration is
 pending. Stop testing and check the log before retrying 0 with the panel on.
 
 ## Troubleshooting
@@ -185,7 +187,7 @@ pending. Stop testing and check the log before retrying 0 with the panel on.
 | `sudo bash irisxe-animtest.sh` | Window animation smoothness: minimizes and restores a Finder window by itself, measures frames per second and compares the current way with the speed fix being tested |
 | `./irisxe-metaltest --missing` | Metal calls apps made that the driver doesn't handle yet |
 
-**Live switches** (`sudo sysctl ...`): `debug.irisxe_scanout=0` copies frames instead of showing them directly; `debug.irisxe_async=0/1` asynchronous command buffers (on by default since v0.68.33, from 90 s after boot; boot-arg `-irisxenoasync` turns it off); `debug.irisxe_batch=N` draws per GPU job (6 by default since v0.68.35, from 90 s after boot; boot-arg `irisxebatch=N`). `debug.irisxe_flush=0/1` smart flushing between draws (on by default since v0.70.17, from 90 s after boot; boot-arg `-irisxenoflush` turns it off); `debug.irisxe_lean=0..4` fewer GPU stalls between draws (4 by default since v0.70.24 = fixed base addresses, no GPU stop for a base change before every draw, and no stalls between draws; 3 = only the fixed base addresses; both switch themselves off after a GPU reset; boot-args `-irisxenofixed`, `-irisxenolean4` make them unavailable); `debug.irisxe_batch=1..24` draws per GPU job (16 by default since v0.70.19); `debug.irisxe_fillread=0/1` opaque draws into 8-bit colour targets read the old pixels first so the GPU writes whole cache lines (v0.70.27 test); `debug.irisxe_wsmerge=0/1` WindowServer draws merged across render passes (test); `debug.irisxe_queue=0/1` (only with boot-arg `-irisxequeue` since v0.70.25: pixel boxes in tests) a draw job that comes while the GPU is busy waits behind the running one and is started by its end, the next job is prepared meanwhile (test, v0.70.20; boot-arg `-irisxenoqueue` makes it unavailable); `debug.irisxe_worker=0/1` the GPU worker: a kernel thread runs apps' draws (off by default since v0.68.44 - slower with WindowServer waiting for it; boot-arg `-irisxeworker`). Chromium / Electron GPU processes (Brave, Claude, GitHub Desktop, VS Code ...) stay on their own software renderer unless named in `irisxe-apps`.
+**Live switches** (`sudo sysctl ...`): `debug.irisxe_surfacebind=0` stops drawing into WindowServer's screen images for protected video (the screen goes black while it plays, as before v0.70.90); `debug.irisxe_scanout=0` copies frames instead of showing them directly; `debug.irisxe_async=0/1` asynchronous command buffers (on by default since v0.68.33, from 90 s after boot; boot-arg `-irisxenoasync` turns it off); `debug.irisxe_batch=N` draws per GPU job (6 by default since v0.68.35, from 90 s after boot; boot-arg `irisxebatch=N`). `debug.irisxe_flush=0/1` smart flushing between draws (on by default since v0.70.17, from 90 s after boot; boot-arg `-irisxenoflush` turns it off); `debug.irisxe_lean=0..4` fewer GPU stalls between draws (4 by default since v0.70.24 = fixed base addresses, no GPU stop for a base change before every draw, and no stalls between draws; 3 = only the fixed base addresses; both switch themselves off after a GPU reset; boot-args `-irisxenofixed`, `-irisxenolean4` make them unavailable); `debug.irisxe_batch=1..24` draws per GPU job (16 by default since v0.70.19); `debug.irisxe_fillread=0/1` opaque draws into 8-bit colour targets read the old pixels first so the GPU writes whole cache lines (v0.70.27 test); `debug.irisxe_wsmerge=0/1` WindowServer draws merged across render passes (test); `debug.irisxe_queue=0/1` (only with boot-arg `-irisxequeue` since v0.70.25: pixel boxes in tests) a draw job that comes while the GPU is busy waits behind the running one and is started by its end, the next job is prepared meanwhile (test, v0.70.20; boot-arg `-irisxenoqueue` makes it unavailable); `debug.irisxe_worker=0/1` the GPU worker: a kernel thread runs apps' draws (off by default since v0.68.44 - slower with WindowServer waiting for it; boot-arg `-irisxeworker`). Chromium / Electron GPU processes (Brave, Claude, GitHub Desktop, VS Code ...) stay on their own software renderer unless named in `irisxe-apps`.
 
 **Apps on the GPU:** list program names, one per line, in `/Library/Preferences/irisxe-apps`.
 

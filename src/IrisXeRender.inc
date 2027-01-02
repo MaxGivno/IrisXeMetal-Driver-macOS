@@ -300,6 +300,8 @@ static const UInt32 kDrawCmds[369] = {
 #define RD_VS_BTCOUNT          166, 18
 #define RD_CLIP_NONPERSP       214,  8
 #define RD_CLIP_XYTEST         214, 28
+#define RD_CLIP_UCDFORCE       213, 17   // Force User Clip Distance Clip Test Enable Bitmask
+#define RD_CLIP_UCDMASK        214, 16   // User Clip Distance Clip Test Enable Bitmask (8 bits)
 #define RD_RASTER_CULL         221, 16
 #define RD_RASTER_FRONTCCW     221, 21
 #define RD_RASTER_FILLF        221,  5

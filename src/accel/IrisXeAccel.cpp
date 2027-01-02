@@ -462,6 +462,18 @@ static int sysctlWsMerge SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_debug, OID_AUTO, irisxe_wsmerge, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, sysctlWsMerge, "I",
             "1: WindowServer's draws of several render passes go to the GPU together (up to 32 per call)");
+// v0.70.76: sudo sysctl debug.irisxe_computebatch=0/1 - neighbouring compute dispatches in one GPU job
+extern int gIrisXeComputeBatch;
+static int sysctlComputeBatch SYSCTL_HANDLER_ARGS {
+    int v = gIrisXeComputeBatch;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (v < 0 || v > 1) return EINVAL;
+    gIrisXeComputeBatch = v;
+    return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, irisxe_computebatch, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, sysctlComputeBatch, "I",
+            "1: compute dispatches that follow each other go to the GPU as one job (up to 24), 0: one by one");
 // v0.70.17: sudo sysctl debug.irisxe_lean=0/1/2 - fewer GPU pipeline stalls between the draws of a job (IrisXeCore)
 static int sysctlLean SYSCTL_HANDLER_ARGS {
     int v = gIrisXeLean;
@@ -529,6 +541,10 @@ static int sysctlVideo SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_debug, OID_AUTO, irisxe_video, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, sysctlVideo, "I",
             "hardware video decoding: 0 record only, 1 self-test, 2 decode + record, 3 decode");
+// v0.70.90: debug.irisxe_surfacebind=0 - WindowServer's screen images without a CPU address are not drawn in place (as before)
+int gIrisXeSurfaceBind = 1;
+SYSCTL_INT(_debug, OID_AUTO, irisxe_surfacebind, CTLFLAG_RW | CTLFLAG_LOCKED, &gIrisXeSurfaceBind, 0,
+           "draw into WindowServer's screen images that have no CPU address (protected video): 1 yes (default), 0 no");
 // v0.70.32: sudo sysctl debug.irisxe_hevc=1 - offer HEVC to VideoToolbox and RECORD its streams (never run on the GPU
 // yet: Gen12 needs translated HCP commands). 0 = not offered. Off at every boot.
 extern int IrisXeVideoHevc();
@@ -541,6 +557,19 @@ static int sysctlHevc SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_debug, OID_AUTO, irisxe_hevc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, sysctlHevc, "I",
             "HEVC decoding: 0 not offered, 1 offered + record only (nothing runs on the GPU)");
+// v0.70.87: debug.irisxe_vadriver=0 - programs started afterwards load Apple's Ice Lake video driver directly, as before
+extern int IrisXeVideoDriver();
+extern void IrisXeVideoSetDriver(int own);
+static int sysctlVADriver SYSCTL_HANDLER_ARGS {
+    int v = IrisXeVideoDriver();
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (v < 0 || v > 1 || IrisXeVideoDriver() < 0) return EINVAL;
+    IrisXeVideoSetDriver(v);
+    return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, irisxe_vadriver, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, sysctlVADriver, "I",
+            "video driver: 1 IrisXeVADriver.bundle (default), 0 Apple's Ice Lake driver with everything it lists, -1 hardware video off");
 // Shader compiler switches exposed on IrisXeAccelerator (IrisXe-Compiler) so sandboxed apps
 // (Safari, Calendar) can read them without hitting /Library/Preferences/irisxe-compiler.
 static int sysctlCompiler SYSCTL_HANDLER_ARGS {
@@ -569,8 +598,10 @@ void IrisXeRegisterSysctl() {
     sysctl_register_oid(&sysctl__debug_irisxe_wspipe);      // v0.70.15
     sysctl_register_oid(&sysctl__debug_irisxe_lean);        // v0.70.17
     sysctl_register_oid(&sysctl__debug_irisxe_wsmerge);     // v0.70.19
+    sysctl_register_oid(&sysctl__debug_irisxe_computebatch);   // v0.70.76
     sysctl_register_oid(&sysctl__debug_irisxe_queue);       // v0.70.20
     sysctl_register_oid(&sysctl__debug_irisxe_fillread);    // v0.70.27
+    sysctl_register_oid(&sysctl__debug_irisxe_surfacebind); // v0.70.90
     sysctl_register_oid(&sysctl__debug_irisxe_async);       // v0.63.0
     sysctl_register_oid(&sysctl__debug_irisxe_flush);       // v0.63.1
     sysctl_register_oid(&sysctl__debug_irisxe_batch);
@@ -579,6 +610,7 @@ void IrisXeRegisterSysctl() {
     sysctl_register_oid(&sysctl__debug_irisxe_vcstest);     // v0.67.0
     sysctl_register_oid(&sysctl__debug_irisxe_video);       // v0.69.0
     sysctl_register_oid(&sysctl__debug_irisxe_hevc);        // v0.70.32
+    sysctl_register_oid(&sysctl__debug_irisxe_vadriver);    // v0.70.87
     sysctl_register_oid(&sysctl__debug_irisxe_compiler);
     sSysctlOn = true;
 }
@@ -823,6 +855,16 @@ int IrisXeAccelerator::coreCompute(UInt32 space, const UInt32 *kernel, UInt32 dw
     for (UInt32 i = 0; i < ntex; i++) a.tex[i] = tex[i];
     for (UInt32 i = 0; i < nsamp; i++) a.samp[i] = samp[i];
     spaceCall(c, fSymSpace, kXeSpaceCompute, &a);
+    return a.result;
+}
+
+// v0.70.76: several dispatches in one job; -10: no IrisXeCore, or one older than 0.70.76
+int IrisXeAccelerator::coreComputes(struct XeSpaceArgs *d, UInt32 count, UInt32 timeoutMS) {
+    IOService *c = findCore();
+    if (!c || fSpaceABI < 13 || !count) return -10;
+    XeSpaceArgs a = {};
+    a.space = d[0].space; a.va = (UInt64)(uintptr_t)d; a.count = count; a.timeoutMS = timeoutMS; a.result = -12;
+    spaceCall(c, fSymSpace, kXeSpaceComputes, &a);
     return a.result;
 }
 

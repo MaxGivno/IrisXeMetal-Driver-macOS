@@ -115,6 +115,11 @@ public:
     IOBufferMemoryDescriptor *btpMem = nullptr;
     volatile UInt32 *btpVA = nullptr;
     UInt64   btpPhys = 0;
+    // v0.70.76: kernel, constant and state pages for each dispatch of a compute job with several (GPU VA CPT_SLOT_VA(i))
+    IOBufferMemoryDescriptor *cptMem = nullptr;
+    volatile UInt32 *cptVA = nullptr;
+    UInt64   cptPhys = 0;
+    UInt32   mtlComputeBatches = 0, mtlComputeBatched = 0;
     UInt64   drwPhys = 0;
     bool     rcsOn = false, rcsCtxFresh = true, rcsFirstDone = false;
     UInt32   rcsRingTail = 0, rcsSeqSubmitted = 0, rcsSeqDone = 0, rcsPCSent = 0, rcsPCOK = 0;
@@ -178,7 +183,8 @@ public:
     IOReturn gpuFreqSetGated();
     UInt32   mtlSpaceStat[5] = {};                    // created, destroyed, switches, live, leaked
     IOReturn mtlSpaceOp(UInt32 op, void *args);
-    int      mtlRunCompute(const struct XeSpaceArgs *a, UInt32 *seqOut);
+    int      mtlBuildCompute(const struct XeSpaceArgs *a, volatile UInt32 *kp, UInt64 base, UInt32 *c);
+    int      mtlRunCompute(const struct XeSpaceArgs *a, UInt32 count, UInt32 timeoutMS, UInt32 *seqOut);
     int      mtlRunDraw3D(const struct XeSpaceArgs *a, UInt32 *seqOut);   // milestone 5c
     int      mtlCheckDraw(const struct XeDrawDesc *d);                  // v0.49.0
     int      mtlBuildDraw(const struct XeDrawDesc *d, volatile UInt32 *base, UInt32 baseVA, UInt32 &n, UInt32 cap);
