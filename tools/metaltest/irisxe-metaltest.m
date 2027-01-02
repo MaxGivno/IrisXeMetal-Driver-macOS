@@ -1523,6 +1523,8 @@ static int metalDrawTest(void) {
             { "r5_vs",    "r5_fs",      "write mask red + alpha", { 0, 0.5, 1, 1 }, 9 },
             { "r5_vs",    "r5_fs",      "drawIndexedPrimitives uint16 + baseVertex", { 0, 0, 0, 1 }, 10 },
             { "r5_vs",    "r5_fs",      "drawIndexedPrimitives uint32 strip + restart + offset", { 0, 0, 0, 1 }, 11 },
+            // v0.70.71: upside down vertices in an upside down viewport: the same picture
+            { "r5_vs",    "r5_fs",      "viewport with a negative height", { 0, 0, 0, 1 }, 12 },
         };
         const int ncases = sizeof(cases) / sizeof(cases[0]);
         int fails = 0;
@@ -1595,7 +1597,8 @@ static int metalDrawTest(void) {
                     [enc setVertexBytes:v length:sizeof(v) atIndex:0];
                 } else if (!strcmp(cases[t].vs, "r5_vs")) {
                     float v[3][8];
-                    for (int i = 0; i < 3; i++) for (int k = 0; k < 8; k++) v[i][k] = kTriB[i][k];
+                    for (int i = 0; i < 3; i++) for (int k = 0; k < 8; k++) v[i][k] = kind == 12 && k == 1 ? -kTriB[i][k] : kTriB[i][k];
+                    if (kind == 12) [enc setViewport:(MTLViewport){ 0, 64, 64, -64, 0, 1 }];
                     [enc setVertexBytes:v length:sizeof(v) atIndex:0];
                 } else {
                     [enc setVertexBytes:pos length:sizeof(pos) atIndex:0];
@@ -1650,7 +1653,7 @@ static int metalDrawTest(void) {
                                 for (int k = 0; k < 2; k++) uv[k] += q[i] / qs * (kTriB[i][k] * 0.5 + 0.5);
                             }
                             const double *cc = cases[t].clear;
-                            if (kind == 0 || kind == 4 || kind == 8 || kind == 10 || kind == 11) exp = rgba8(pc);
+                            if (kind == 0 || kind == 4 || kind == 8 || kind == 10 || kind == 11 || kind == 12) exp = rgba8(pc);
                             else if (kind == 6) {           // src = (colour.rgb, 0.5)
                                 double c[4];
                                 for (int k = 0; k < 3; k++) c[k] = pc[k] * 0.5 + cc[k] * 0.5;
@@ -2229,6 +2232,26 @@ static int texMoreTest(void) {
         }
         printf("    blit / mipmap / format test: %s\n", fails ? "FAILED" : "ALL OK");
         return fails ? 1 : 0;
+    }
+}
+
+// ---- v0.70.69: arguments of a stitchable function ----
+// Core Image makes such a function from every kernel written as source text and crashes if Metal answers no arguments.
+static int reflectTest(void) {
+    @autoreleasepool {
+        id<MTLDevice> d = ourDevice();
+        if (!d) { printf("    no IrisXe device\n"); return 2; }
+        NSError *e = nil;
+        id<MTLLibrary> lib = [[d newLibraryWithSource:@"[[stitchable]] float4 xe_reflect(float4 a, float b) { return a * b; }"
+                                              options:nil error:&e] autorelease];
+        id f = [[lib newFunctionWithName:@"xe_reflect"] autorelease];
+        if (!f) { printf("    no function: %s\n", e ? e.localizedDescription.UTF8String : "?"); return 3; }
+        NSArray *a = ((id (*)(id, SEL))objc_msgSend)(f, sel_registerName("arguments"));
+        id ret = ((id (*)(id, SEL))objc_msgSend)(f, sel_registerName("returnType"));
+        bool ok = a.count == 2 && ret && [[a[0] name] isEqual:@"a"] && [[a[1] name] isEqual:@"b"];
+        printf("    stitchable function: %lu arguments (want 2: a, b), return type %s: %s\n", (unsigned long)a.count,
+               ret ? "known" : "missing", ok ? "PASS" : "FAIL");
+        return ok ? 0 : 1;
     }
 }
 
@@ -4286,6 +4309,7 @@ int main(int argc, const char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--mrt")) return mrtTest();
     if (argc > 1 && !strcmp(argv[1], "--texmore")) return texMoreTest();
     if (argc > 1 && !strcmp(argv[1], "--genmips")) return genMipDepthTest();
+    if (argc > 1 && !strcmp(argv[1], "--reflect")) return reflectTest();        // v0.70.69
     if (argc > 1 && !strcmp(argv[1], "--window")) return windowTest();
     if (argc > 1 && !strcmp(argv[1], "--missing"))                 // --missing [program] [minutes]
         return missingReport(argc > 2 ? argv[2] : NULL, argc > 3 ? atoi(argv[3]) : 0);

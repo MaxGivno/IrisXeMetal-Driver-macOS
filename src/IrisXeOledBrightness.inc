@@ -29,6 +29,10 @@ public:
             if (v && f->oledPanel.state() == 2) err = EIO;
             else if (!f->oledSet(v ? f->backlightLevel(1024) : 0, v ? 1024 : 0)) err = EIO;
         }
+        if (!err) {
+            f->oledWanted = v;
+            if (v) f->oledLevel = f->backlightLevel(1024);
+        }
         IOLockUnlock(f->oledLock);
         return err;
     }
@@ -56,8 +60,10 @@ bool IrisXeFB::oledSet(UInt32 level, UInt32 maximum) {
 void IrisXeFB::oledPower(bool awake) {
     if (!oledLock) return;
     IOLockLock(oledLock);
-    // End the experiment before handing the link to the existing power path.
+    // Give the panel its own values back before handing the link to the existing power path.
     if (!awake && oledAwake && oledPanel.state()) oledSet(0, 0);
     oledAwake = awake;
+    // The link is up again: back to the slider's level. A refusal leaves the firmware's own brightness.
+    if (awake && oledWanted && !oledPanel.state()) oledSet(oledLevel, 1024);
     IOLockUnlock(oledLock);
 }

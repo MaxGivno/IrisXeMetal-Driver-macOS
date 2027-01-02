@@ -32,6 +32,12 @@ static bool videoOff() { return PE_parse_boot_argn("-irisxenovideo", nullptr, 0)
 bool IrisXeVideoTestPending() { return !videoOff(); }
 void IrisXeVideoSetROPrivate(UInt32 n) { sROPriv = n; }
 
+static int sOwnDriver = -1;                      // -1: hardware video off, nothing announced
+int IrisXeVideoDriver() { return sOwnDriver; }
+void IrisXeVideoSetDriver(int own) {
+    sOwnDriver = own;
+    sVideoAccel->setProperty("IODVDBundleName", own ? "IrisXeVADriver" : "AppleIntelICLGraphicsVADriver");
+}
 void IrisXeVideoTestStart(IrisXeAccelerator *accel) {
     sVideoAccel = accel;
     IORegistryEntry *opt = IORegistryEntry::fromPath("/options", gIODTPlane);
@@ -51,7 +57,8 @@ void IrisXeVideoTestStart(IrisXeAccelerator *accel) {
     sStage = 3;                                      // v0.70.0: decode on VCS0 from the start
     // what Apple's Ice Lake accelerator announces (research round 33), H.264 only for now: AppleGVA loads the VA
     // driver named by IODVDBundleName. HEVC / VP9 (IOGVAHEVCDecode / IOGVAVP9Decode) need Gen12 command changes.
-    accel->setProperty("IODVDBundleName", "AppleIntelICLGraphicsVADriver");
+    // v0.70.87: ours (/Library/GPUBundles/IrisXeVADriver.bundle), Apple's without what this GPU cannot run
+    IrisXeVideoSetDriver(1);
     accel->setProperty("IOGVACodec", "Gen11");
     accel->setProperty("IOGVAXDecode", "2");
     accel->setProperty("IOVARendererID", 17301632ULL, 32);
