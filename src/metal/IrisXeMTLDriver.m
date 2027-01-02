@@ -159,6 +159,34 @@ static id makeBuffer(id dev, void *ptr, NSUInteger len, NSUInteger opts, id deal
     return b;
 }
 
+// v0.70.90: a buffer whose GPU address leads to the memory of IOSurface s, for a surface without a CPU address
+// (WindowServer's screen images while protected video plays). The kernel driver does it when it gets an IOSurface
+// resource (type 0x82, Apple's argument layout) with our tag and the buffer's address. nil = not possible.
+#define XE_SURF_TAG 0x31535849u               // "IXS1"
+static id makeSurfaceBuffer(id dev, IOSurfaceRef s, NSUInteger len) {
+    void *(*create)(void *, void *, uint32_t) = (void *(*)(void *, void *, uint32_t))dlsym(RTLD_DEFAULT, "IOAccelResourceCreate");
+    void (*release)(void *) = (void (*)(void *))dlsym(RTLD_DEFAULT, "IOAccelResourceRelease");
+    SEL shared = sel_registerName("sharedRef");
+    if (!create || !release || ![dev respondsToSelector:shared]) return nil;
+    id b = makeBuffer(dev, NULL, len, MTLResourceStorageModeShared, nil);
+    uint8_t a[XE_RES_ARGS_SIZE];
+    memset(a, 0, sizeof(a));
+    *(uint32_t *)a = 0x82;
+    *(uint16_t *)(a + 0x08) = (uint16_t)IOSurfaceGetWidth(s);
+    *(uint16_t *)(a + 0x0a) = (uint16_t)IOSurfaceGetHeight(s);
+    *(uint16_t *)(a + 0x0c) = 1;
+    *(uint16_t *)(a + 0x20) = 0x101;
+    a[0x23] = (uint8_t)IOSurfaceGetBytesPerElement(s);
+    *(uint32_t *)(a + 0x40) = IOSurfaceGetID(s);
+    *(uint32_t *)(a + 0x4c) = 0xc0;
+    *(uint32_t *)(a + 0x68) = XE_SURF_TAG;
+    *(uint64_t *)(a + 0x70) = b ? ((uint64_t (*)(id, SEL))objc_msgSend)(b, sel_registerName("gpuAddress")) : 0;
+    void *r = b ? create(((void *(*)(id, SEL))objc_msgSend)(dev, shared), a, sizeof(a)) : NULL;
+    if (!r) { [b release]; return nil; }
+    release(r);                               // the buffer keeps the surface's memory now
+    return b;
+}
+
 static id xe_newBufferWithLength(id self, SEL _cmd, NSUInteger len, NSUInteger opts) {
     return makeBuffer(self, NULL, len, opts, nil);
 }

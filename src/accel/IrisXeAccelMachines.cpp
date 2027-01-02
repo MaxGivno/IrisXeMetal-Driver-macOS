@@ -611,6 +611,32 @@ int irisxeMapForGPU(IrisXeAccelerator *ax, IOAccelTask *task, UInt64 va, UInt64 
     return mapForGPU(ax, task, va, len, nullptr);
 }
 
+// v0.70.90: put md's pages behind the buffer that process `task` has at va and has not used on the GPU yet. mapForGPU
+// writes them into the page tables like the buffer's own; they are let go with the buffer.
+bool irisxeBindSurface(IOAccelTask *task, UInt64 va, IOMemoryDescriptor *md) {
+    IOLock *l = mapLock();
+    if (!l || !task || !va || !md) return false;
+    bool ok = false;
+    IOLockLock(l);
+    int best = -1;
+    for (int i = 0; i < XE_MAX_MAPS; i++) {
+        XeMapEntry &e = sMaps[i];
+        if (!e.map || e.task != task || (UInt64)e.map->getGPUVirtualAddress() != va) continue;
+        if (best < 0 || e.seq > sMaps[best].seq) best = i;
+    }
+    if (best >= 0) {
+        XeMapEntry &e = sMaps[best];
+        UInt64 have = ((UInt64)md->getLength() + 4095) & ~4095ULL;
+        if (e.wired) ok = e.md == md;              // the family may initialize two resources for one request
+        else if ((UInt64)e.map->getLength() <= have && md->prepare() == kIOReturnSuccess) {
+            md->retain();
+            e.md = md; e.wired = ok = true;
+        }
+    }
+    IOLockUnlock(l);
+    return ok;
+}
+
 IRISXE_SLOT_RET IrisXeMemoryMap::releaseFromGPUPageTable() {
     IrisXeAccelerator *ax = IrisXeAccelerator::sInstance;
     UInt64 va  = (UInt64)getGPUVirtualAddress();

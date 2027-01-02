@@ -602,19 +602,22 @@ static id xe_newTextureIOS(id self, SEL _cmd, id desc, IOSurfaceRef s, NSUIntege
     // IRISXE_IOSCOPY=1: the old way (copy).
     static int copyMode = -1;
     if (copyMode < 0) copyMode = getenv("IRISXE_IOSCOPY") != NULL || gDesktopIOSCopy;   // v0.51.25: or "copy" in the desktop test
-    void *base = IOSurfaceGetBaseAddress(s);
+    static int bind = -1;                                 // v0.70.90: IRISXE_IOSBIND=1: a test treats its surface like a protected one
+    if (bind < 0) bind = getenv("IRISXE_IOSBIND") != NULL;
+    void *base = bind ? NULL : IOSurfaceGetBaseAddress(s);
     size_t bpr = IOSurfaceGetBytesPerRow(s), alloc = IOSurfaceGetAllocSize(s);
     size_t need = bpr * x->height;
-    if (!copyMode && IOSurfaceGetPlaneCount(s) == 0 && plane == 0 && base && !((uintptr_t)base & 4095) &&
+    if (!copyMode && IOSurfaceGetPlaneCount(s) == 0 && plane == 0 && !((uintptr_t)base & 4095) &&
         bpr >= x->width * x->bpp && !(bpr & 63) && alloc >= need && IOSurfaceGetHeight(s) >= x->height) {
-        id b = makeBuffer(self, base, (alloc + 4095) & ~(size_t)4095, MTLResourceStorageModeShared, nil);
+        size_t whole = (alloc + 4095) & ~(size_t)4095;
+        id b = base ? makeBuffer(self, base, whole, MTLResourceStorageModeShared, nil) : makeSurfaceBuffer(self, s, whole);
         uint64_t va = b ? ((uint64_t (*)(id, SEL))objc_msgSend)(b, sel_registerName("gpuAddress")) : 0;
         if (b && va && !(va & 4095)) {
             [x->buf release];
             x->buf = b; x->pitch = bpr; x->size = alloc; x->iosDirect = true;
-            os_log(gLog, "IrisXeMTL: IOSurface %u texture %lux%lu format %lu: drawn in place (pitch %lu, GPU 0x%llx)",
+            os_log(gLog, "IrisXeMTL: IOSurface %u texture %lux%lu format %lu: drawn in place (pitch %lu, GPU 0x%llx%{public}s)",
                    IOSurfaceGetID(s), (unsigned long)x->width, (unsigned long)x->height, (unsigned long)x->format,
-                   (unsigned long)bpr, va);
+                   (unsigned long)bpr, va, base ? "" : ", no CPU address");
             return t;
         }
         [b release];
