@@ -1288,8 +1288,9 @@ static void drawWith(id cb, XeRState *st, NSUInteger prim, NSUInteger start, NSU
             float gy0 = ((ry0 + ry1) / 2 - 16384.0f - m31) / m11, gy1 = ((ry0 + ry1) / 2 + 16384.0f - m31) / m11;
             g[0] = fminf(gx0, gx1); g[1] = fmaxf(gx0, gx1); g[2] = fminf(gy0, gy1); g[3] = fmaxf(gy0, gy1);
         }
-        float xmin = (float)fmax(v.originX, 0), ymin = (float)fmax(v.originY, 0);
-        float xmax = (float)fmin(v.originX + v.width, st->width) - 1, ymax = (float)fmin(v.originY + v.height, st->height) - 1;
+        // v0.70.71: width / height may be negative (a flipped picture: OpenGL's renderer does it for every draw)
+        float xmin = (float)fmax(fmin(v.originX, v.originX + v.width), 0), ymin = (float)fmax(fmin(v.originY, v.originY + v.height), 0);
+        float xmax = (float)fmin(fmax(v.originX, v.originX + v.width), st->width) - 1, ymax = (float)fmin(fmax(v.originY, v.originY + v.height), st->height) - 1;
         uint32_t vp[14] = { fbits(m00), fbits(m11), fbits(m22), fbits(m30), fbits(m31), fbits(m32),
                             fbits(g[0]), fbits(g[1]), fbits(g[2]), fbits(g[3]),
                             fbits(xmin), fbits(xmax), fbits(ymin), fbits(ymax) };

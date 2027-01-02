@@ -728,7 +728,8 @@ public:
         };
         for (auto &kv : vals) consider(kv.first);
         for (auto &kv : vvals) if (!vals.count(kv.first)) consider(kv.first);
-        std::sort(cand.begin(), cand.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+        std::sort(cand.begin(), cand.end(), [&](const auto &a, const auto &b) {
+            return a.first != b.first ? a.first < b.first : layoutPos[a.second] < layoutPos[b.second]; });
         for (auto &c : cand) {
             int fr = 0; for (int r = REG_FIRST; r < REG_END; r++) if (!inUse[r]) fr++;
             if (fr >= want) break;
@@ -758,7 +759,8 @@ public:
             if (!evictable(v)) return;
             int d = nextUse(v);
             size_t n = regsOf(v).size();
-            if (d > bd || (d == bd && n > bn)) { bd = d; best = v; bn = n; }
+            // v0.70.59: equal ones by position, not by address: the same shader always gives the same code
+            if (d > bd || (d == bd && (n > bn || (n == bn && layoutPos[v] < layoutPos[best])))) { bd = d; best = v; bn = n; }
         };
         for (auto &kv : vals) consider(kv.first);
         for (auto &kv : vvals) if (!vals.count(kv.first)) consider(kv.first);
@@ -3341,7 +3343,9 @@ public:
     }
     void release(LLVMValueRef v) {
         if (!released.insert(v).second) return;
-        if (!spilled.empty() && spilled.count(v)) dropSpill(v);
+        // v0.70.59: a reloaded value holds no reference to its temporaries; one that another value shares now
+        // (insertelement, bitcast, ..) stays with that value, commit() frees the others
+        if (!spilled.empty() && spilled.count(v)) { dropSpill(v); return; }
         for (uint8_t r : regsOf(v)) if (--ref[r] <= 0) { ref[r] = 0; inUse[r] = false; }
     }
     void done(LLVMValueRef v) {
@@ -3356,8 +3360,8 @@ public:
         auto it = remaining.find(v);
         if (it == remaining.end() || it->second <= 0) return;
         if (--it->second == 0) {
-            if (spilled.count(v)) { if (vals.count(v) || vvals.count(v)) release(v); else { released.insert(v); dropSpill(v); } }
-            else if (vals.count(v) || vvals.count(v)) done(v);
+            // v0.70.59: a spilled value too: its slot may be used again only after the loop that reads it
+            if (spilled.count(v) || vals.count(v) || vvals.count(v)) done(v);
         }
     }
     void commit() {
@@ -4175,7 +4179,9 @@ public:
         emit(alu2(OP_MUL, s1, reg(u, UD), scal(u, 0, UD), imm(privBytes * 8, UW)));
         emit(alu2(OP_ADD, s1, reg(u, UD), scal(u, 0, UD), imm(XE_SCRATCH_MAGIC, UD)));   // + the scratch buffer
         Ctl a; a.weAll = true; a.swsb = swsbDist(1);
-        emit(alu1(OP_MOV, a, reg(l, UD), imm(0x76543210, V)));               // lane numbers
+        // a V immediate may only go to word elements (Mesa brw_eu_validate), as in the compute prologue
+        emit(alu1(OP_MOV, a, reg(t, UW), imm(0x76543210, V)));               // lane numbers as words
+        emit(alu1(OP_MOV, a, reg(l, UD), reg(t, UW)));
         emit(alu2(OP_MUL, a, reg(l, UD), reg(l, UD), imm(privBytes, UW)));
         emit(alu2(OP_ADD, a, reg(privReg, UD), reg(l, UD), scal(u, 0, UD)));   // this lane's area
         commit();
@@ -4397,19 +4403,25 @@ public:
         // test only (XEC_SPILLTEST=n): compute kernels with n registers, spilling as render functions do,
         // so the simulator can check the spill code
         int spillTest = getenv("XEC_SPILLTEST") ? atoi(getenv("XEC_SPILLTEST")) : 0;
-        if (spillTest) {
-            spillMode = true; spillReserve = 2048; spillBase = privBytes;
+        if (spillTest) spillReserve = 2048;
+        // v0.70.59: out of registers: spill into this lane's scratch area, as render functions do (v0.51.9)
+        spillMode = spillReserve != 0;
+        if (spillMode) {
+            spillBase = privBytes;
             privBytes = (privBytes + spillReserve + 15) & ~15u;
+            if (privBytes > 63 * 16 && !spillTest)       // outInfo bits 29:24
+                fail("out of registers, and spilling needs more than 1008 bytes of scratch per lane");
             int n = 0; for (LLVMBasicBlockRef b = LLVMGetFirstBasicBlock(fn); b; b = LLVMGetNextBasicBlock(b))
                 for (LLVMValueRef I = LLVMGetFirstInstruction(b); I; I = LLVMGetNextInstruction(I)) layoutPos[I] = n++;
         }
         analyze(fn);
         countUses(fn);
-        if (spillTest) findLazy(fn);
+        if (spillMode) findLazy(fn);
         allocSLM(fn);
         bindArguments(fn);
         prologue();
-        if (spillTest) { REG_END = REG_FIRST + spillTest; spillAddr = newReg(); ref[spillAddr]++; commit(); }
+        if (spillTest) REG_END = REG_FIRST + spillTest;
+        if (spillMode) { spillAddr = newReg(); ref[spillAddr]++; commit(); }
         // lanes outside the grid sit out the whole kernel (so data-dependent
         // loops can't spin on garbage in those lanes)
         cf(CF_IF, true, false, 2);
@@ -5089,33 +5101,53 @@ static void unrollShortLoops(LLVMValueRef entry) {
     }
 }
 
-static std::map<int, int> gTestHints, gTestFails;      // XEC_SPILLTEST retries (test only)
 static int compileComputeOnce(const void *bitcode, size_t len, const char *function,
                               uint32_t *out, uint32_t maxDW, uint32_t *outDW, uint32_t *outInfo,
-                              uint64_t *outSamplers, char *log, size_t logLen);
+                              uint64_t *outSamplers, char *log, size_t logLen,
+                              uint32_t spillReserve, uint32_t *spillNeed, uint32_t *spillCount,
+                              const std::map<int, int> &loopHints, std::map<int, int> *loopFails);
 extern "C" int irisxe_compile_air(const void *bitcode, size_t len, const char *function,
                                   uint32_t *out, uint32_t maxDW, uint32_t *outDW, uint32_t *outInfo,
                                   uint64_t *outSamplers, char *log, size_t logLen) {
-    gTestHints.clear();
+    // v0.70.59: 1) plain; 2) out of registers: spill to scratch (the reserve grows to what was used);
+    // 3) still out of registers: spill before the ifs / loops that ran out. As irisxe_compile_air_render.
+    std::map<int, int> hints, fails;
+    uint32_t reserve = 0, used = 0, count = 0;
+    bool test = getenv("XEC_SPILLTEST") != nullptr;          // reserves 2048 bytes itself (run())
     int rc = 0;
     for (int attempt = 0; attempt < 30; attempt++) {
-        gTestFails.clear();
-        rc = compileComputeOnce(bitcode, len, function, out, maxDW, outDW, outInfo, outSamplers, log, logLen);
-        if (!getenv("XEC_SPILLTEST") || rc != -3 || gTestFails.empty()) break;
+        fails.clear();
+        rc = compileComputeOnce(bitcode, len, function, out, maxDW, outDW, outInfo, outSamplers, log, logLen,
+                                reserve, &used, &count, hints, &fails);
+        bool regs = rc == -3 && log && strstr(log, "out of registers");
+        if (!test && regs && !reserve) { reserve = 256; continue; }
+        if (!test && reserve && used > reserve && (regs || rc == 0)) { reserve = (used + 15) & ~15u; continue; }
+        if (rc != -3 || fails.empty()) break;
         bool grew = false;
-        for (auto &f : gTestFails) if (gTestHints[f.first] < 6) { gTestHints[f.first]++; grew = true; }
+        for (auto &f : fails) if (hints[f.first] < 6) { hints[f.first]++; grew = true; }
         if (!grew) break;
+    }
+    if (rc == 0 && used > (test ? 2048u : reserve)) {        // never hand out code that writes past its scratch area
+        if (log) snprintf(log, logLen, "out of registers: spilling needs %u bytes, %u reserved", used, reserve);
+        if (outDW) *outDW = 0;
+        return -3;
+    }
+    if (rc == 0 && count && log) {
+        size_t l = strlen(log);
+        if (l + 60 < logLen) snprintf(log + l, logLen - l, " [spilled %u, %u bytes scratch per lane]", count, reserve);
     }
     return rc;
 }
 static int compileComputeOnce(const void *bitcode, size_t len, const char *function,
                               uint32_t *out, uint32_t maxDW, uint32_t *outDW, uint32_t *outInfo,
-                              uint64_t *outSamplers, char *log, size_t logLen) {
+                              uint64_t *outSamplers, char *log, size_t logLen,
+                              uint32_t spillReserve, uint32_t *spillNeed, uint32_t *spillCount,
+                              const std::map<int, int> &loopHints, std::map<int, int> *loopFails) {
     if (log && logLen) log[0] = 0;
     if (outDW) *outDW = 0;
     if (outInfo) *outInfo = 0;
     Compiler c;
-    c.loopHint = gTestHints;
+    c.spillReserve = spillReserve; c.loopHint = loopHints;
     c.ctx = LLVMContextCreate();
     LLVMMemoryBufferRef buf = LLVMCreateMemoryBufferWithMemoryRange((const char *)bitcode, len, "air", 0);
     int rc = 0;
@@ -5167,8 +5199,8 @@ static int compileComputeOnce(const void *bitcode, size_t len, const char *funct
             } catch (const Fail &f) {
                 if (log) snprintf(log, logLen, "%s", f.msg.c_str());
                 rc = -3;
-                gTestFails = c.loopFail;
             }
+            *spillNeed = c.spillMax; *spillCount = c.spillCount; *loopFails = c.loopFail;
         }
         LLVMDisposeModule(c.mod);
     }

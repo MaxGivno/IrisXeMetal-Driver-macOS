@@ -935,6 +935,7 @@ bool IrisXeFB::backlightAvailable() const {
 }
 
 UInt32 IrisXeFB::backlightLevel(UInt32 maxLevel) const {
+    if (oledNoPwm) return (UInt32)((UInt64)oledLevel * maxLevel / 1024);
     UInt32 freq = readReg(TGL_BLC_PWM_FREQ1);
     if (!freq) return maxLevel;
     UInt64 duty = readReg(TGL_BLC_PWM_DUTY1);
@@ -967,6 +968,17 @@ void IrisXeFB::noteBrightness(const char *key, UInt32 value) {
 }
 
 void IrisXeFB::setBacklightLevel(UInt32 level, UInt32 maxLevel) {
+    if (oledNoPwm) {                      // no PWM registers to write; AUX only after debug.irisxe_oledbl=1
+        if (!maxLevel || powerState < 2) return;
+        if (level > maxLevel) level = maxLevel;
+        if (oledLock) IOLockLock(oledLock);
+        oledLevel = (UInt32)((UInt64)level * 1024 / maxLevel);
+        if (oledLock) {
+            if (oledAwake && oledPanel.state() == 1) oledSet(level, maxLevel);
+            IOLockUnlock(oledLock);
+        }
+        return;
+    }
     UInt32 freq = readReg(TGL_BLC_PWM_FREQ1);
     if (!mmio || !freq || !maxLevel) return;
     if (level > maxLevel) level = maxLevel;
@@ -986,6 +998,7 @@ void IrisXeFB::setBacklightLevel(UInt32 level, UInt32 maxLevel) {
     setProperty("IrisXe-BacklightDuty", (unsigned long long)duty, 32);
     if (oledLock) {
         IOLockLock(oledLock);
+        oledLevel = (UInt32)((UInt64)level * 1024 / maxLevel);
         if (oledAwake && oledPanel.state() == 1) oledSet(level, maxLevel);
         IOLockUnlock(oledLock);
     }
@@ -1434,11 +1447,17 @@ bool IrisXeFB::start(IOService *provider) {
     setProperty("model", "Intel Iris Xe Graphics (IrisXeFB)");
     setProperty("IrisXe-Version", KEXT_VERSION);
 
+    const bool oledMatch = width == 3456 && height == 2160 &&
+        !PE_parse_boot_argn("-irisxenodpms", nullptr, 0) &&
+        IrisXeOledBrightness::matches(edid, edidLen);
+    oledNoPwm = oledMatch && !backlightAvailable();
+
     // Brightness handler: IODisplay finds it in our registry subtree.
-    if (backlightAvailable() && !PE_parse_boot_argn("-irisxenobl", nullptr, 0)) {
+    if (brightnessAvailable() && !PE_parse_boot_argn("-irisxenobl", nullptr, 0)) {
         backlight = IrisXeBacklight::withFramebuffer(this);
         if (backlight && !backlight->attach(this)) OSSafeReleaseNULL(backlight);
-        setProperty("IrisXe-Backlight", backlight ? "handler attached" : "handler failed");
+        setProperty("IrisXe-Backlight", !backlight ? "handler failed" :
+                    oledNoPwm ? "handler attached (no PWM, AUX only)" : "handler attached");
     } else {
         setProperty("IrisXe-Backlight", "not available");
     }
@@ -1455,9 +1474,7 @@ bool IrisXeFB::start(IOService *provider) {
         LOG("display doze: %s", b);
     }
 
-    if (backlight && width == 3456 && height == 2160 &&
-        !PE_parse_boot_argn("-irisxenodpms", nullptr, 0) &&
-        IrisXeOledBrightness::matches(edid, edidLen))
+    if (backlight && oledMatch)
         oledLock = IOLockAlloc();
 
     if (!super::start(provider)) {
