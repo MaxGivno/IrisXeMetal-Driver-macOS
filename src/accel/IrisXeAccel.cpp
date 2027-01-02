@@ -462,6 +462,18 @@ static int sysctlWsMerge SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_debug, OID_AUTO, irisxe_wsmerge, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, sysctlWsMerge, "I",
             "1: WindowServer's draws of several render passes go to the GPU together (up to 32 per call)");
+// v0.70.76: sudo sysctl debug.irisxe_computebatch=0/1 - neighbouring compute dispatches in one GPU job
+extern int gIrisXeComputeBatch;
+static int sysctlComputeBatch SYSCTL_HANDLER_ARGS {
+    int v = gIrisXeComputeBatch;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (v < 0 || v > 1) return EINVAL;
+    gIrisXeComputeBatch = v;
+    return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, irisxe_computebatch, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, sysctlComputeBatch, "I",
+            "1: compute dispatches that follow each other go to the GPU as one job (up to 24), 0: one by one");
 // v0.70.17: sudo sysctl debug.irisxe_lean=0/1/2 - fewer GPU pipeline stalls between the draws of a job (IrisXeCore)
 static int sysctlLean SYSCTL_HANDLER_ARGS {
     int v = gIrisXeLean;
@@ -582,6 +594,7 @@ void IrisXeRegisterSysctl() {
     sysctl_register_oid(&sysctl__debug_irisxe_wspipe);      // v0.70.15
     sysctl_register_oid(&sysctl__debug_irisxe_lean);        // v0.70.17
     sysctl_register_oid(&sysctl__debug_irisxe_wsmerge);     // v0.70.19
+    sysctl_register_oid(&sysctl__debug_irisxe_computebatch);   // v0.70.76
     sysctl_register_oid(&sysctl__debug_irisxe_queue);       // v0.70.20
     sysctl_register_oid(&sysctl__debug_irisxe_fillread);    // v0.70.27
     sysctl_register_oid(&sysctl__debug_irisxe_async);       // v0.63.0
@@ -837,6 +850,16 @@ int IrisXeAccelerator::coreCompute(UInt32 space, const UInt32 *kernel, UInt32 dw
     for (UInt32 i = 0; i < ntex; i++) a.tex[i] = tex[i];
     for (UInt32 i = 0; i < nsamp; i++) a.samp[i] = samp[i];
     spaceCall(c, fSymSpace, kXeSpaceCompute, &a);
+    return a.result;
+}
+
+// v0.70.76: several dispatches in one job; -10: no IrisXeCore, or one older than 0.70.76
+int IrisXeAccelerator::coreComputes(struct XeSpaceArgs *d, UInt32 count, UInt32 timeoutMS) {
+    IOService *c = findCore();
+    if (!c || fSpaceABI < 13 || !count) return -10;
+    XeSpaceArgs a = {};
+    a.space = d[0].space; a.va = (UInt64)(uintptr_t)d; a.count = count; a.timeoutMS = timeoutMS; a.result = -12;
+    spaceCall(c, fSymSpace, kXeSpaceComputes, &a);
     return a.result;
 }
 

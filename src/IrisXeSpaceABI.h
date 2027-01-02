@@ -8,7 +8,8 @@
 #pragma once
 #include <libkern/OSTypes.h>
 
-#define IRISXE_SPACE_ABI     12     // 12 = v0.69.0: kXeSpaceVideoRun, kXeSpaceVideoSelfTest (hardware video decoding)
+#define IRISXE_SPACE_ABI     13     // 13 = v0.70.76: kXeSpaceComputes (several compute dispatches in one job)
+// #define IRISXE_SPACE_ABI     12     // 12 = v0.69.0: kXeSpaceVideoRun, kXeSpaceVideoSelfTest (hardware video decoding)
 // #define IRISXE_SPACE_ABI     11     // 11 = v0.67.0: kXeSpaceVcsTest (video engine test, report: va = buffer, len = size)
                                    // 10 = v0.63.0: kXeSpaceDraw tpg bit 0 = leave the last job running (seq in va); kXeSpaceWaitSeq
 // #define IRISXE_SPACE_ABI     9      // 9 = v0.58.7: a space also maps GPU VA 1 GB .. 4 GB (IRISXE_HI_VA..IRISXE_HI_END)
@@ -46,6 +47,10 @@ enum {
                             //      ABI 4: va != 0: the kernel is at that GPU address of the space (64-byte aligned,
                             //      <= kXeKernelMaxDW dwords) instead of in cmds
 };
+#define kXeSpaceComputes   14       // v0.70.76 (ABI 13): in: space, va = XeSpaceArgs[count] (each filled as for kXeSpaceCompute), timeoutMS:
+                                    //      run them in order in one job. count <= XE_CPT_SLOTS; result as kXeSpaceCompute;
+                                    //      -7 / -8 / -16: one can't run this way, nothing was sent to the GPU (run them one by one)
+#define XE_CPT_SLOTS       24
 #define kXeComputeSLM      0x00FFFFFFu      // bytes of threadgroup (shared local) memory, <= 65536
 #define kXeComputeBarrier  0x80000000u      // the kernel uses threadgroup barriers
 #define kXeKernelMaxDW     1048576u         // kernel in GPU memory: up to 4 MB (v0.51.9; was 256 KB)
