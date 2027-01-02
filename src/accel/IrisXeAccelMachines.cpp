@@ -325,19 +325,52 @@ IRISXE_SLOT_RET IrisXeMemoryMap::commitIntoGPUPageTable() {
 struct XeMapEntry { IrisXeMemoryMap *map; IOAccelTask *task; IOMemoryDescriptor *md; UInt64 va;
                     UInt32 pages, seq, space; bool wired;
                     bool mapped;          // v0.60.0: its pages are in the GPU page tables of `space` (no re-check needed)
-                    UInt64 cva, clen; };  // v0.68.38: its GPU address / length, read once (the full search read them
+                    UInt64 cva, clen;     // v0.68.38: its GPU address / length, read once (the full search read them
                                           // through two virtual calls for each of up to 4096 maps, every time)
+                    UInt32 bucket, next, prev; };   // v0.70.77: its list in sMapHead (numbers + 1, 0 = none)
 // v0.60.0: the last maps found for GPU commands, looked at before the full table (a draw uses a few buffers and
 // textures again and again; the full search read the address and length of up to 4096 maps, for every resource)
 struct XeHit { IOAccelTask *task; IrisXeMemoryMap *map; int idx; UInt64 va, len; };
-#define XE_HITS 1024                  // v0.60.1: 256 (32 missed 14% of lookups); v0.68.38: 1024 (Maps: 2200 maps, 30% missed)
+#define XE_HITS 32                    // v0.70.77: 1024 -> 32: a miss now costs less than looking through 1024 of these
 static XeHit sHits[XE_HITS];
 static UInt32 sHitNext;
 static UInt64 sHitFast, sHitSlow;
 struct XeTaskRec  { IOAccelTask *task; UInt32 maps; int space; };   // space -1 = none yet
-#define XE_MAX_MAPS  4096                    // v0.42.2: 512 was too few for Maps ("skipped: not in the page tables")
+// v0.70.77: up to 65536 maps, in blocks of 1024 made when needed. 4096 for all programs together was too few for OpenGL
+// (Grapher: Apple's renderer makes a small buffer for every glBegin): a map that didn't fit was never found again and
+// everything using it was skipped. To keep the search short the maps are in lists by GPU address: 256 KB of addresses per
+// list (all processes), one list for maps bigger than that, one for maps whose address isn't known yet.
+#define XE_MAP_BLOCK 1024
+#define XE_MAX_MAPS  65536                   // v0.42.2: 512 was too few for Maps ("skipped: not in the page tables")
+#define XE_MAP_BIG   16384
+#define XE_MAP_NEW   16385
 #define XE_MAX_TASKS 64
-static XeMapEntry sMaps[XE_MAX_MAPS];
+static XeMapEntry *sMapBlock[XE_MAX_MAPS / XE_MAP_BLOCK];
+static UInt32 sMapHead[XE_MAP_NEW + 1];
+static UInt32 sMapFree, sMapEnd;             // first free entry (number + 1, linked by next); entries ever used
+static inline XeMapEntry &mapAt(UInt32 i) { return sMapBlock[i / XE_MAP_BLOCK][i % XE_MAP_BLOCK]; }
+static void mapLink(UInt32 i, UInt32 bucket) {                  // these three: sMapLock held
+    XeMapEntry &e = mapAt(i);
+    e.bucket = bucket; e.prev = 0; e.next = sMapHead[bucket];
+    if (e.next) mapAt(e.next - 1).prev = i + 1;
+    sMapHead[bucket] = i + 1;
+}
+static void mapUnlink(UInt32 i) {
+    XeMapEntry &e = mapAt(i);
+    if (e.prev) mapAt(e.prev - 1).next = e.next; else sMapHead[e.bucket] = e.next;
+    if (e.next) mapAt(e.next - 1).prev = e.prev;
+}
+static int mapSlot() {                                          // a free entry, -1 = none
+    if (sMapFree) { UInt32 i = sMapFree - 1; sMapFree = mapAt(i).next; return (int)i; }
+    if (sMapEnd >= XE_MAX_MAPS) return -1;
+    XeMapEntry *&b = sMapBlock[sMapEnd / XE_MAP_BLOCK];
+    if (!b) {
+        b = (XeMapEntry *)IOMalloc(sizeof(XeMapEntry) * XE_MAP_BLOCK);
+        if (!b) return -1;
+        bzero(b, sizeof(XeMapEntry) * XE_MAP_BLOCK);
+    }
+    return (int)sMapEnd++;
+}
 static XeTaskRec  sTasks[XE_MAX_TASKS];
 static UInt32 sMapSeq;
 static IOLock *sMapLock;
@@ -370,8 +403,8 @@ static void mapStatPublish() {
     if ((tick++ & 63) || !l) return;
     struct { IOAccelTask *task; UInt64 bytes, top; UInt32 n; } u[8] = {};
     IOLockLock(l);
-    for (int i = 0; i < XE_MAX_MAPS; i++) {
-        XeMapEntry &e = sMaps[i];
+    for (UInt32 i = 0; i < sMapEnd; i++) {
+        XeMapEntry &e = mapAt(i);
         if (!e.map) continue;
         UInt64 mva = (UInt64)e.map->getGPUVirtualAddress(), mlen = (UInt64)e.map->getLength();
         int k = 0;
@@ -415,12 +448,13 @@ IRISXE_SLOT_RET IrisXeMemoryMap::init(IOGraphicsAccelerator2 *a, IOAccelTask *t,
     IOLock *l = mapLock();
     if ((r & 0xff) && l) {
         IOLockLock(l);
-        int i = 0;
-        while (i < XE_MAX_MAPS && sMaps[i].map) i++;
-        XeTaskRec *rec = i < XE_MAX_MAPS ? taskRec(t, true) : nullptr;
-        if (rec) {
+        XeTaskRec *rec = taskRec(t, true);
+        int i = rec ? mapSlot() : -1;
+        if (i >= 0) {
             rec->maps++;
-            sMaps[i] = XeMapEntry{ this, t, nullptr, 0, 0, ++sMapSeq, 0, false, false, 0, 0 };
+            mapAt((UInt32)i) = XeMapEntry{ this, t, nullptr, 0, 0, ++sMapSeq, 0, false, false, 0, 0, 0, 0, 0 };
+            mapLink((UInt32)i, XE_MAP_NEW);
+            xeIndex = (UInt32)i + 1;
             sMapStat[0]++;
         } else sMapStat[1]++;
         IOLockUnlock(l);
@@ -433,11 +467,11 @@ void IrisXeMemoryMap::free() {
     IrisXeAccelerator *ax = IrisXeAccelerator::sInstance;
     if (l) {
         IOLockLock(l);
-        for (int i = 0; i < XE_MAX_MAPS; i++) {
-            if (sMaps[i].map != this) continue;
+        if (xeIndex) {                                          // 0: it didn't get an entry
+            const UInt32 i = xeIndex - 1;
             for (int h = 0; h < XE_HITS; h++) if (sHits[h].map == this) sHits[h] = XeHit{};   // v0.60.0
             sMapGen++;                                                                     // v0.68.37
-            XeMapEntry &e = sMaps[i];
+            XeMapEntry &e = mapAt(i);
             if (e.wired && e.md) {
                 if (ax && e.pages) {
                     ax->coreUnmapPages(e.space, e.va, e.pages);
@@ -452,9 +486,11 @@ void IrisXeMemoryMap::free() {
                 *rec = XeTaskRec{ nullptr, 0, -1 };
                 if (sMapStat[6]) sMapStat[6]--;
             }
-            e = XeMapEntry{ nullptr, nullptr, nullptr, 0, 0, 0, 0, false, false, 0, 0 };
+            mapUnlink(i);
+            e = XeMapEntry{ nullptr, nullptr, nullptr, 0, 0, 0, 0, false, false, 0, 0, 0, sMapFree, 0 };
+            sMapFree = xeIndex;
+            xeIndex = 0;
             if (sMapStat[0]) sMapStat[0]--;
-            break;
         }
         IOLockUnlock(l);
     }
@@ -478,7 +514,7 @@ static int mapForGPU(IrisXeAccelerator *ax, IOAccelTask *task, UInt64 va, UInt64
         for (int j = 0; j < XE_HITS; j++) {         // v0.68.37: newest first (the same few buffers again and again)
             XeHit &x = sHits[(sHitNext - 1 - (UInt32)j) % XE_HITS];
             if (x.task != task || !x.map || va < x.va || va + len > x.va + x.len) continue;
-            XeMapEntry &e = sMaps[x.idx];
+            XeMapEntry &e = mapAt((UInt32)x.idx);
             if (e.map != x.map || e.task != task || !e.wired || !e.mapped || e.space != (UInt32)space) { x = XeHit{}; continue; }
             sHitFast++;
             IOLockUnlock(l);
@@ -491,17 +527,32 @@ static int mapForGPU(IrisXeAccelerator *ax, IOAccelTask *task, UInt64 va, UInt64
     int best = -1;
     bool other = false, newMap = false;
     UInt64 bva = 0, blen = 0;
-    for (int i = 0; i < XE_MAX_MAPS; i++) {
-        XeMapEntry &e = sMaps[i];
-        if (!e.map || (best >= 0 && e.seq < sMaps[best].seq)) continue;
-        if (!e.cva || !e.clen) { e.cva = (UInt64)e.map->getGPUVirtualAddress(); e.clen = (UInt64)e.map->getLength(); }
-        UInt64 mva = e.cva, mlen = e.clen;
-        if (!mva || !mlen || va < mva || va + len > mva + mlen) continue;
-        if (e.task != task) { other = true; continue; }
-        best = i; bva = mva; blen = mlen;
+    for (UInt32 n = sMapHead[XE_MAP_NEW]; n; ) {               // v0.70.77: new maps go into the list of their address
+        UInt32 i = n - 1;
+        XeMapEntry &e = mapAt(i);
+        n = e.next;
+        e.cva = (UInt64)e.map->getGPUVirtualAddress(); e.clen = (UInt64)e.map->getLength();
+        if (!e.cva || !e.clen) continue;                       // not yet
+        mapUnlink(i);
+        mapLink(i, e.clen > 0x40000 || e.cva >> 32 ? XE_MAP_BIG : (UInt32)(e.cva >> 18));
     }
+    auto look = [&](UInt32 bucket) {
+        for (UInt32 n = sMapHead[bucket]; n; n = mapAt(n - 1).next) {
+            XeMapEntry &e = mapAt(n - 1);
+            if (va < e.cva || va + len > e.cva + e.clen) continue;
+            if (e.task != task) { other = true; continue; }
+            if (best >= 0 && e.seq < mapAt((UInt32)best).seq) continue;
+            best = (int)(n - 1); bva = e.cva; blen = e.clen;
+        }
+    };
+    if (!(va >> 32)) {                                         // a small map holding va starts in its 256 KB or the 256 KB before
+        UInt32 g = (UInt32)(va >> 18);
+        look(g);
+        if (g) look(g - 1);
+    }
+    look(XE_MAP_BIG);
     if (best >= 0 && space >= 0) {
-        XeMapEntry &e = sMaps[best];
+        XeMapEntry &e = mapAt((UInt32)best);
         if (e.wired && e.mapped && e.space == (UInt32)space) { result = space; if (sure) *sure = true; }
         else if (e.wired && ax->coreIsMapped((UInt32)space, va, len)) result = space;   // already there
         else {
@@ -547,8 +598,8 @@ UInt64 irisxeFindMemoryVA(IOAccelTask *task, const void *mem, UInt64 *lenOut) {
     if (!l || !mem) return 0;
     UInt64 va = 0, len = 0; UInt32 seq = 0;
     IOLockLock(l);
-    for (int i = 0; i < XE_MAX_MAPS; i++) {
-        XeMapEntry &e = sMaps[i];
+    for (UInt32 i = 0; i < sMapEnd; i++) {
+        XeMapEntry &e = mapAt(i);
         if (!e.map || e.task != task || *(void **)((UInt8 *)e.map + 0x18) != mem || e.seq < seq) continue;
         va = (UInt64)e.map->getGPUVirtualAddress(); len = (UInt64)e.map->getLength(); seq = e.seq;
     }
@@ -1012,8 +1063,8 @@ template <class T> static UInt64 texSpan(const T &t) {
     return (UInt64)t.pitch * ((t.array || levels > 1 || tiled) ? t.qpitch : t.height) * (t.layers ? t.layers : 1);
 }
 
-static IRISXE_SLOT_RET runDispatch(IOAccelCommandQueue *q, IrisXeAccelerator *ax, IOAccelTask *task,
-                                   const XeDispatchCmd *d, const UInt8 *end) {
+// checks one dispatch, maps its memory and describes it for IrisXeCore; false: it can't run (counted)
+static bool prepDispatch(IrisXeAccelerator *ax, IOAccelTask *task, const XeDispatchCmd *d, const UInt8 *end, XeSpaceArgs *a) {
     bool inBuf = (d->info & XE_INFO_CODE_IN_BUFFER) != 0;
     UInt32 inl = inBuf ? 0 : d->kernelDW * 4;            // code bytes after the command
     if (d->size < sizeof(XeDispatchCmd) || d->nbuf > 6 || !d->kernelDW ||
@@ -1022,31 +1073,31 @@ static IRISXE_SLOT_RET runDispatch(IOAccelCommandQueue *q, IrisXeAccelerator *ax
         (const UInt8 *)d + sizeof(XeDispatchCmd) + inl > end ||
         (inBuf && (!d->codeVA || (d->codeVA & 63) || d->codeVA + d->kernelDW * 4ULL > 0xFFFFFFFFULL))) {
         ax->countMetal(8, 1);
-        return 0;
+        return false;
     }
     UInt32 ctd[8] = {};
     int space = -1;
     for (UInt32 i = 0; i < d->nbuf; i++) {
         if (!d->bufVA[i]) continue;                        // slot not bound (v0.29.1: scratch in slot 5)
-        if (d->bufVA[i] + d->bufLen[i] > 0xFFFFFFFFULL) { ax->countMetal(8, 1); return 0; }
+        if (d->bufVA[i] + d->bufLen[i] > 0xFFFFFFFFULL) { ax->countMetal(8, 1); return false; }
         int s = ensureMapped(ax, task, d->bufVA[i], d->bufLen[i] ? d->bufLen[i] : 4);
-        if (s < 0 || (space >= 0 && s != space)) return 0;
+        if (s < 0 || (space >= 0 && s != space)) return false;
         space = s;
         ctd[i] = (UInt32)d->bufVA[i];
     }
-    if (d->ntex > kXeMaxTextures || d->nsamp > kXeMaxSamplers) { ax->countMetal(8, 1); return 0; }
+    if (d->ntex > kXeMaxTextures || d->nsamp > kXeMaxSamplers) { ax->countMetal(8, 1); return false; }
     for (UInt32 i = 0; i < d->ntex; i++) {                 // textures: their memory in the same space
         const XeTexDesc &t = d->tex[i];
         if (!t.va) continue;
         UInt64 len = texSpan(t);
-        if (!len || t.va + len > 0xFFFFFFFFULL) { ax->countMetal(8, 1); return 0; }
+        if (!len || t.va + len > 0xFFFFFFFFULL) { ax->countMetal(8, 1); return false; }
         int s = ensureMapped(ax, task, t.va, len);
-        if (s < 0 || (space >= 0 && s != space)) return 0;
+        if (s < 0 || (space >= 0 && s != space)) return false;
         space = s;
     }
     if (inBuf) {                                           // the kernel's own buffer (+ prefetch padding)
         int s = ensureMapped(ax, task, d->codeVA, d->kernelDW * 4 + 256);
-        if (s < 0 || (space >= 0 && s != space)) return 0;
+        if (s < 0 || (space >= 0 && s != space)) return false;
         space = s;
     }
     if (space < 0) {                                       // no buffers: still the process's space
@@ -1054,14 +1105,24 @@ static IRISXE_SLOT_RET runDispatch(IOAccelCommandQueue *q, IrisXeAccelerator *ax
         if (space < 0) space = 0;
     }
     ctd[6] = d->gridX; ctd[7] = d->tpg;
-    trace(q, 5, d->gridX, d->tpg);
-    UInt32 hd[2] = { d->tpgH, d->tpgD }, yz[2] = { d->gridY, d->gridZ };
-    int r = ax->coreCompute((UInt32)space, inBuf ? nullptr : (const UInt32 *)(d + 1), d->kernelDW, ctd, d->groups,
-                            d->tpg, 2000, d->info & ~XE_INFO_CODE_IN_BUFFER, inBuf ? d->codeVA : 0,
-                            d->ntex, d->tex, d->nsamp, d->samp, hd, yz);
+    bzero(a, sizeof(*a));
+    a->space = (UInt32)space; a->cmds = inBuf ? nullptr : (const UInt32 *)(d + 1); a->count = d->kernelDW;
+    a->va = inBuf ? d->codeVA : 0; a->len = d->info & ~XE_INFO_CODE_IN_BUFFER; a->tpg = d->tpg;
+    for (int i = 0; i < 8; i++) a->ctd[i] = ctd[i];
+    for (int i = 0; i < 3; i++) a->groups[i] = d->groups[i];
+    a->tpgHD[0] = d->tpgH; a->tpgHD[1] = d->tpgD; a->gridYZ[0] = d->gridY; a->gridYZ[1] = d->gridZ;
+    a->ntex = d->ntex; a->nsamp = d->nsamp;
+    for (UInt32 i = 0; i < d->ntex; i++) a->tex[i] = d->tex[i];
+    for (UInt32 i = 0; i < d->nsamp; i++) a->samp[i] = d->samp[i];
+    return true;
+}
+
+static void runDispatch1(IOAccelCommandQueue *q, IrisXeAccelerator *ax, const XeSpaceArgs &a) {
+    trace(q, 5, a.ctd[6], a.tpg);
+    int r = ax->coreCompute(a.space, a.cmds, a.count, a.ctd, a.groups, a.tpg, 2000, (UInt32)a.len, a.va,
+                            a.ntex, a.tex, a.nsamp, a.samp, a.tpgHD, a.gridYZ);
     ax->countMetal(r == 0 ? 7 : 8, 1);
-    if (r) IOLog("IrisXeAccel: compute dispatch %u x %u threads failed (%d)\n", d->groups[0], d->tpg, r);
-    return 0;
+    if (r) IOLog("IrisXeAccel: compute dispatch %u x %u threads failed (%d)\n", a.groups[0], a.tpg, r);
 }
 
 // milestone 5c: every piece of memory the draw uses must be in the process's GPU space
@@ -1323,6 +1384,41 @@ static void wsFlushPend(IrisXeAccelerator *ax) {
     drawResult(ax, sWsPend, cnt, space, r, "WindowServer");
 }
 
+// v0.70.76: Apple's OpenGL renderer runs a small kernel before every draw, often hundreds per frame. With
+// debug.irisxe_computebatch=1 the dispatches right after this one go to the GPU with it, in one job.
+int gIrisXeComputeBatch = 0;
+static IRISXE_SLOT_RET runDispatch(IOAccelCommandQueue *q, IrisXeAccelerator *ax, IOAccelTask *task,
+                                   const XeDispatchCmd *d, const UInt8 *end) {
+    static XeSpaceArgs batch[XE_CPT_SLOTS];              // one queue command at a time (Apple's queue lock), as runDraw
+    static_assert(XE_CPT_SLOTS <= XE_ACCEL_BATCH, "skip list");
+    if (!prepDispatch(ax, task, d, end, &batch[0])) return 0;
+    UInt32 cnt = 1;
+    if (gIrisXeComputeBatch && ax->coreABI() >= 13) {
+        if (sSegStart && (const UInt8 *)d >= sSegStart && (const UInt8 *)d < sSegEnd && sSegEnd > end) end = sSegEnd;
+        const UInt8 *p = (const UInt8 *)d + d->size;
+        while (cnt < XE_CPT_SLOTS && !(d->size & 3) && p + sizeof(XeDispatchCmd) <= end) {
+            const XeDispatchCmd *c = (const XeDispatchCmd *)p;
+            if (c->type != XE_KCMD_DISPATCH || c->size < sizeof(XeDispatchCmd) || (c->size & 3)) break;
+            if (!prepDispatch(ax, task, c, end, &batch[cnt]) || batch[cnt].space != batch[0].space) break;   // on its own (and reports)
+            sSkip[cnt - 1] = c;
+            cnt++;
+            p += c->size;
+        }
+    }
+    sSkipN = cnt - 1; sSkipI = 0;
+    if (cnt > 1) {
+        trace(q, 5, batch[0].ctd[6], cnt);
+        int r = ax->coreComputes(batch, cnt, 2000);
+        if (r != -7 && r != -8 && r != -16) {
+            ax->countMetal(r == 0 ? 7 : 8, cnt);
+            if (r) IOLog("IrisXeAccel: %u compute dispatches in one job failed (%d)\n", cnt, r);
+            return 0;
+        }
+    }
+    for (UInt32 i = 0; i < cnt; i++) runDispatch1(q, ax, batch[i]);
+    return 0;
+}
+
 static IRISXE_SLOT_RET runDraw(IOAccelCommandQueue *q, IrisXeAccelerator *ax, IOAccelTask *task,
                                const XeDrawCmd *k, const UInt8 *end, IOAccelSegmentResourceList *list) {
     static XeDrawDesc batch[XE_ACCEL_BATCH];
@@ -1435,7 +1531,7 @@ IRISXE_SLOT_RET IrisXeCommandQueue::processSegmentKernelCommand(IOAccelSegmentRe
         return IOAccelCommandQueue::processSegmentKernelCommand(list, cmd, end);
     }
     IrisXeAccelerator *ax = IrisXeAccelerator::sInstance;
-    if (w[0] == XE_KCMD_DRAW && skipDone(cmd)) return 0;   // v0.49.0: already run with the draw before it
+    if ((w[0] == XE_KCMD_DRAW || w[0] == XE_KCMD_DISPATCH) && skipDone(cmd)) return 0;   // v0.49.0: already run with the one before it
     if (w[0] != XE_KCMD_DRAW) wsFlushPend(ax);             // v0.70.19: WindowServer's collected draws first
     if (w[0] != XE_KCMD_DRAW) irisxeWorkDrain();          // v0.68.40: queued draws first (order)
     if (w[0] != XE_KCMD_DRAW) wsPipeWait(ax);              // v0.70.15: WindowServer's running draw jobs first

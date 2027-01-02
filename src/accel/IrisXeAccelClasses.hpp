@@ -134,6 +134,7 @@ private:
     // Apple's part of the object is 280 bytes; we never touch it, this
     // padding only makes our allocation big enough (checked at run time).
     UInt8 _apple[280];
+    UInt32 xeIndex;         // v0.70.77: ours: its entry in the table of maps (number + 1, 0 = none)
 };
 
 class IrisXeResource : public IOAccelResource2 {

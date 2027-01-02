@@ -54,6 +54,9 @@ static const UInt32 kTestPS16[] = {   // 9 instructions
 };
 #define TESTPS8_VA   (RENDER_DYN_VA + 0x800)        // render page 18 (320 bytes used)
 #define TESTPS16_VA  (RENDER_DYN_VA + 0xA00)
+// v0.70.76: one compute dispatch of a job with several: the same three pages as at CPT_GPU_VA (kernel, constants, state)
+#define CPT_SLOT_PAGES    3
+#define CPT_SLOT_VA(i)    (0x20100000u + (UInt32)(i) * CPT_SLOT_PAGES * 4096u)
 #define SLOT_VA(i)        (DRW_VA + 0x30000u + (UInt32)(i) * 0x4000u)     // GPU 0x20040000 + 16 KB each
 // v0.70.21: binding table pool: one 0x200-byte block per slot (index XE_SLOTS_ALL: the single-draw pages), laid
 // out like the slot's own binding tables (SRF_BTPS 0x0, SRF_BTVS 0x1a0). It is the surface state base of the
@@ -370,6 +373,16 @@ bool IrisXeProbe::gpuStart(IOPCIDevice *pci) {
             else for (UInt32 i = 0; i < BTP_PAGES * 1024; i++) btpVA[i] = 0;
         }
     }
+    // v0.70.76: several compute dispatches in one job
+    cptMem = IOBufferMemoryDescriptor::withOptions(
+        kIODirectionInOut | kIOMemoryPhysicallyContiguous | drawCache, XE_CPT_SLOTS * CPT_SLOT_PAGES * 4096, 4096);
+    if (cptMem) {
+        cptVA = (volatile UInt32 *)cptMem->getBytesNoCopy();
+        seg = 0;
+        cptPhys = cptMem->getPhysicalSegment(0, &seg, kIOMemoryMapperNone);
+        if (!cptVA || !cptPhys || seg < XE_CPT_SLOTS * CPT_SLOT_PAGES * 4096) { cptVA = nullptr; OSSafeReleaseNULL(cptMem); }
+        else for (UInt32 i = 0; i < XE_CPT_SLOTS * CPT_SLOT_PAGES * 1024; i++) cptVA[i] = 0;
+    }
     mtlBatchOK = drwVA && slotVA[XE_BATCH_SLOTS - 1] && mtlBatchTemplatesOK() && !PE_parse_boot_argn("-irisxenobatch", nullptr, 0);
     mtlQueueOK = mtlBatchOK && slotVA[XE_SLOTS_ALL - 1] && !PE_parse_boot_argn("-irisxenoqueue", nullptr, 0);   // v0.70.20
     if (drwVA && !PE_parse_boot_argn("-irisxenoshadow", nullptr, 0))      // v0.60.1
@@ -517,6 +530,10 @@ void IrisXeProbe::gpuBuildTables() {
         static_assert(BTP_VA + BTP_PAGES * 4096 <= SLOT_VA(0) && BTP_VA >= DRW_VA + DRW_PAGES * 4096, "binding table pool");
         if (btpVA)                                              // v0.70.21: binding table pool
             for (UInt32 k = 0; k < BTP_PAGES; k++) p64(pt, ((BTP_VA - (UInt32)CPT_GPU_VA) >> 12) + k, (btpPhys + (UInt64)k * 4096) | 3);
+        static_assert(CPT_SLOT_VA(0) >= SLOT_VA(XE_SLOTS_ALL) && CPT_SLOT_VA(XE_CPT_SLOTS) <= CPT_GPU_VA + 0x200000, "compute slots");
+        if (cptVA)                                              // v0.70.76: compute slots
+            for (UInt32 k = 0; k < XE_CPT_SLOTS * CPT_SLOT_PAGES; k++)
+                p64(pt, ((CPT_SLOT_VA(0) - (UInt32)CPT_GPU_VA) >> 12) + k, (cptPhys + (UInt64)k * 4096) | 3);
         for (UInt32 i = 0; i < XE_SLOTS_ALL; i++) {          // v0.49.0: batch slots, laid out as the draw pages
             if (!slotVA[i]) continue;
             UInt32 pte = (SLOT_VA(i) - (UInt32)CPT_GPU_VA) >> 12;
@@ -1183,12 +1200,12 @@ void IrisXeProbe::gpuStatus(const char *err) {
              gpuRC6On ? "on" : "off", gpuRC6Pct, gpuHeartbeats,
              gpuIrqMSI ? "MSI" : "legacy", gpuIrqIndex, gpuWakes, waApplied ? "on" : "off");
     setProperty("IrisXe-GPU", s);
-    char m[480];
+    char m[540];
     snprintf(m, sizeof(m), "page tables %s | pages mapped %u | Metal jobs %u ok, %u failed | "
-             "process spaces: live %u, created %u, freed %u, switches %u, kept (GPU busy) %u | compute jobs %u ok, %u failed (with barriers %u, split last group %u, kernels in GPU memory %u, with textures %u) | draws %u, clears %u, failed %u, cs_debug_mode2 %x",
+             "process spaces: live %u, created %u, freed %u, switches %u, kept (GPU busy) %u | compute jobs %u ok, %u failed (with barriers %u, split last group %u, kernels in GPU memory %u, with textures %u, %u of them in %u shared jobs) | draws %u, clears %u, failed %u, cs_debug_mode2 %x",
              mtlPT ? "ready (GPU VA 0-256 MB)" : "NONE", mtlMapped, mtlJobs, mtlJobFails,
              mtlSpaceStat[3], mtlSpaceStat[0], mtlSpaceStat[1], mtlSpaceStat[2], mtlSpaceStat[4],
-             mtlComputeJobs, mtlComputeFails, mtlComputeBarrier, mtlComputeSplit, mtlComputeBig, mtlComputeTex,
+             mtlComputeJobs, mtlComputeFails, mtlComputeBarrier, mtlComputeSplit, mtlComputeBig, mtlComputeTex, mtlComputeBatched, mtlComputeBatches,
              mtlDraws, mtlClears, mtlDrawFails, mtlDbgMode2 & 0x7FFFFFFFu);
     setProperty("IrisXe-Metal", m);
     if (!getProperty("IrisXe-Draw")) setProperty("IrisXe-Draw", "ready (milestone 5a: run irisxe-metaltest)");
@@ -1632,9 +1649,12 @@ static void packSamplerState(volatile UInt32 *p, const XeSampDesc &d, UInt32 bor
 #define MEDIA_STATE_FLUSH_CMD 0x70040000u
 #define PC_TLB_INVALIDATE     (1u << 18)
 
-int IrisXeProbe::mtlRunCompute(const XeSpaceArgs *a, UInt32 *seqOut) {
-    if (!gpuUp || gpuHung || !gpuWL) return -1;
-    if (!rcsOn || !rcsVA) return -6;
+#define CPT_JOB_DW            144u               // commands of one dispatch, at most (124 now)
+static UInt32 sCptBuf[XE_CPT_SLOTS * CPT_JOB_DW];  // mtlJobLock held
+
+// Writes one dispatch's kernel, constants and state into its three pages (kp, GPU address base) and its commands to c.
+// Returns the number of command dwords, or an error (nothing sent yet).
+int IrisXeProbe::mtlBuildCompute(const XeSpaceArgs *a, volatile UInt32 *kp, UInt64 base, UInt32 *c) {
     UInt32 tpg = a->tpg, threads = (tpg + 7) / 8;
     // ABI 8: W x H x D thread groups (the walker runs them as W H D threads in a row)
     UInt32 tH = a->tpgHD[0] ? a->tpgHD[0] : 1, tD = a->tpgHD[1] ? a->tpgHD[1] : 1;
@@ -1675,18 +1695,18 @@ int IrisXeProbe::mtlRunCompute(const XeSpaceArgs *a, UInt32 *seqOut) {
         return -16;
     }
     // our pages: kernel + IDD, CURBE (1 cross-thread register + 1 per thread)
-    volatile UInt32 *kp = rcsVA + R_CPT_KERNEL * 1024;
-    volatile UInt32 *dp = rcsVA + R_CPT_DATA * 1024;
+    volatile UInt32 *dp = kp + 1024;
+    const UInt64 curbeVA = base + (CPT_CURBE_VA - CPT_GPU_VA), stateVA = base + (CPT_STATE_VA - CPT_GPU_VA);
     if (!inMem) for (UInt32 k = 0; k < CPT_KERNEL_MAX; k++) kp[k] = k < a->count ? a->cmds[k] : 0;
     volatile UInt32 *idd = kp + CPT_IDD_OFF / 4;
-    idd[0] = inMem ? (UInt32)a->va : (UInt32)CPT_GPU_VA;   // kernel start (instruction base 0)
+    idd[0] = inMem ? (UInt32)a->va : (UInt32)base;   // kernel start (instruction base 0)
     if (inMem) mtlComputeBig++;
     idd[1] = 0; idd[2] = 0; idd[3] = 0; idd[4] = 0;
     idd[5] = 1u << 16;                           // per-thread constant data: 1 register
     idd[6] = threads | (slmEnc << 16) | (barrier ? 1u << 21 : 0);   // threads in a group, SLM, barrier
     idd[7] = 1;                                  // cross-thread constant data: 1 register
     if (a->ntex || a->nsamp) {                   // milestone 4: textures / samplers
-        volatile UInt32 *sp = rcsVA + R_CPT_STATE * 1024;
+        volatile UInt32 *sp = kp + 2048;
         for (UInt32 k = 0; k < kXeMaxTextures; k++) {
             XeTexDesc none = {};
             packSurfaceState(sp + (0x40 * (1 + k)) / 4, k < a->ntex ? a->tex[k] : none);
@@ -1694,10 +1714,10 @@ int IrisXeProbe::mtlRunCompute(const XeSpaceArgs *a, UInt32 *seqOut) {
         }
         for (UInt32 k = 0; k < kXeMaxSamplers; k++) {
             XeSampDesc s = k < a->nsamp ? a->samp[k] : XeSampDesc{};
-            packSamplerState(sp + (CPT_SAMPLER_OFF + 16 * k) / 4, s, CPT_DYN(CPT_STATE_VA + CPT_BORDER_OFF));
+            packSamplerState(sp + (CPT_SAMPLER_OFF + 16 * k) / 4, s, CPT_DYN(stateVA + CPT_BORDER_OFF));
         }
         for (UInt32 k = 0; k < 16; k++) sp[CPT_BORDER_OFF / 4 + k] = 0;
-        idd[3] = (CPT_DYN(CPT_STATE_VA + CPT_SAMPLER_OFF) & ~31u) | ((a->nsamp ? (a->nsamp + 3) / 4 : 0) << 2);
+        idd[3] = (CPT_DYN(stateVA + CPT_SAMPLER_OFF) & ~31u) | ((a->nsamp ? (a->nsamp + 3) / 4 : 0) << 2);
         idd[4] = a->ntex & 31;                   // binding table at offset 0, prefetch count
         mtlComputeTex++;
     }
@@ -1720,7 +1740,7 @@ int IrisXeProbe::mtlRunCompute(const XeSpaceArgs *a, UInt32 *seqOut) {
     UInt32 rightMask = lanesLast >= 32 ? 0xFFFFFFFFu : ((1u << lanesLast) - 1);
     __asm__ volatile("mfence" ::: "memory");
 
-    UInt32 c[128]; UInt32 n = 0;
+    UInt32 n = 0;
     // new page-table entries: TLB invalidate (with CS stall + post-sync write, as i915)
     c[n++] = GFX_OP_PIPE_CONTROL(6);
     // + instruction / state / constant cache invalidate: the kernel and its
@@ -1730,8 +1750,8 @@ int IrisXeProbe::mtlRunCompute(const XeSpaceArgs *a, UInt32 *seqOut) {
     c[n++] = R_GGTT_ADDR + R_HWSP * 4096 + 0x80 * 4; c[n++] = 0; c[n++] = 0; c[n++] = 0;
     UInt32 sba = n + 13;                                            // STATE_BASE_ADDRESS starts at kComputeCmds[13]
     for (UInt32 k = 0; k < 35; k++) c[n++] = kComputeCmds[k];       // PC, PIPELINE_SELECT GPGPU, PC, STATE_BASE_ADDRESS
-    c[sba + 4] = (UInt32)CPT_STATE_VA | 0x41;                       // surface state base (modify, MOCS 4)
-    c[sba + 5] = (UInt32)(CPT_STATE_VA >> 32);
+    c[sba + 4] = (UInt32)stateVA | 0x41;                       // surface state base (modify, MOCS 4)
+    c[sba + 5] = (UInt32)(stateVA >> 32);
     c[sba + 6] = (UInt32)CPT_DSB | 0x41;                            // dynamic state base (v0.30.2)
     c[sba + 7] = (UInt32)(CPT_DSB >> 32);
     c[n++] = MEDIA_VFE_STATE_CMD; c[n++] = 0; c[n++] = 0;
@@ -1740,8 +1760,8 @@ int IrisXeProbe::mtlRunCompute(const XeSpaceArgs *a, UInt32 *seqOut) {
     c[n++] = ((curbeRegs + 1) & ~1u) | (2u << 16);   // CURBE allocation, URB entry size
     c[n++] = 0; c[n++] = 0; c[n++] = 0;
     for (UInt32 k = 44; k < 50; k++) c[n++] = kComputeCmds[k];      // PC
-    c[n++] = MEDIA_CURBE_LOAD_CMD; c[n++] = 0; c[n++] = curbeBytes; c[n++] = CPT_DYN(CPT_CURBE_VA);
-    c[n++] = MEDIA_IDD_LOAD_CMD; c[n++] = 0; c[n++] = lastTPG ? 64 : 32; c[n++] = CPT_DYN(CPT_GPU_VA + CPT_IDD_OFF);
+    c[n++] = MEDIA_CURBE_LOAD_CMD; c[n++] = 0; c[n++] = curbeBytes; c[n++] = CPT_DYN(curbeVA);
+    c[n++] = MEDIA_IDD_LOAD_CMD; c[n++] = 0; c[n++] = lastTPG ? 64 : 32; c[n++] = CPT_DYN(base + CPT_IDD_OFF);
     if (!lastTPG || a->groups[0] > 1) {
         c[n++] = GPGPU_WALKER_CMD; c[n++] = 0; c[n++] = 0; c[n++] = 0;
         c[n++] = (threads - 1);                  // thread width max, SIMD8
@@ -1767,7 +1787,27 @@ int IrisXeProbe::mtlRunCompute(const XeSpaceArgs *a, UInt32 *seqOut) {
     c[n++] = PC_CS_STALL | (1u << 27) | (1u << 5) | (1u << 7);
     c[n++] = 0; c[n++] = 0; c[n++] = 0; c[n++] = 0;
 
-    UInt32 seq = 0, waited = 0, timeoutMS = a->timeoutMS ? a->timeoutMS : 2000;
+    return (int)n;
+}
+
+// v0.70.76: count dispatches, one after the other, in one job. Each brings the whole command sequence of a single one
+// (it ends with a cache flush and waits for the threads), so the next sees what it wrote; only the wait for the GPU in
+// between is gone (~0.1 ms each).
+int IrisXeProbe::mtlRunCompute(const XeSpaceArgs *a, UInt32 count, UInt32 timeoutMS, UInt32 *seqOut) {
+    if (!gpuUp || gpuHung || !gpuWL) return -1;
+    if (!rcsOn || !rcsVA) return -6;
+    if (!count || count > XE_CPT_SLOTS || (count > 1 && !cptVA)) return -7;
+    static_assert(R_CPT_DATA == R_CPT_KERNEL + 1 && R_CPT_STATE == R_CPT_KERNEL + 2, "compute pages in a row");
+    UInt32 *c = sCptBuf, n = 0;
+    for (UInt32 i = 0; i < count; i++) {
+        int k = count == 1 ? mtlBuildCompute(a, rcsVA + R_CPT_KERNEL * 1024, CPT_GPU_VA, c)
+                           : mtlBuildCompute(a + i, cptVA + i * CPT_SLOT_PAGES * 1024, CPT_SLOT_VA(i), c + n);
+        if (k < 0) return k;
+        n += (UInt32)k;
+    }
+    if (n + 6 >= R_RING_BYTES / 4 / 2) return -7;               // gpuSubmit: half the ring at most
+    UInt32 seq = 0, waited = 0;
+    if (!timeoutMS) timeoutMS = 2000;
     UInt32 resets0 = gpuResets;                                  // v0.44.0
     uint64_t t0_; clock_get_uptime(&t0_);
     for (;;) {
@@ -1782,7 +1822,8 @@ int IrisXeProbe::mtlRunCompute(const XeSpaceArgs *a, UInt32 *seqOut) {
         waited = gpuWait(true, seq, t0_);          // v0.45.0: woken by the job-end interrupt
     }
     if (gpuResets != resets0) { mtlComputeFails++; return -9; }
-    mtlComputeJobs++;
+    mtlComputeJobs += count;
+    if (count > 1) { mtlComputeBatches++; mtlComputeBatched += count; }
     gpuStatus(nullptr);
     return 0;
 }
@@ -2229,7 +2270,7 @@ int IrisXeProbe::mtlCheckDraw(const XeDrawDesc *d) {
             if (b.enable > 1 || b.src > 14 || b.dst > 14 || b.srcA > 14 || b.dstA > 14 || b.op > 4 || b.opA > 4 || b.writeMask > 15) return -8;
         }
         if (d->scissor[0] > 16384 || d->scissor[1] > 16384 || d->scissor[2] > 16384 || d->scissor[3] > 16384) return -8;
-        if (d->ibType > 2 || d->pad) return -8;
+        if (d->ibType > 2 || d->clipMask > 255) return -8;
         if (d->ibType) {
             UInt32 isz = d->ibType == 1 ? 2 : 4;
             if (!d->ibSize || (d->ibVA & (isz - 1)) || !inSpace(d->ibVA, d->ibSize) || d->vertexStart) return -8;
@@ -2477,6 +2518,10 @@ int IrisXeProbe::mtlBuildDraw(const XeDrawDesc *d, volatile UInt32 *base, UInt32
         }
         DP(t, 0, RD_CLIP_NONPERSP, d->nonPersp ? 1 : 0);
         DP(t, 0, RD_CLIP_XYTEST, d->topology >= 4 && !d->fillLines ? 1 : 0);
+        if (d->clipMask) {                                     // v0.70.83: [[clip_distance]]: VUE slots 2 and 3
+            DP(t, 0, RD_CLIP_UCDFORCE, 1);
+            DP(t, 0, RD_CLIP_UCDMASK, d->clipMask & 0xFF);
+        }
         DP(t, 0, RD_RASTER_CULL, d->cull);
         DP(t, 0, RD_RASTER_FRONTCCW, d->frontCCW ? 1 : 0);
         if (d->fillLines) { DP(t, 0, RD_RASTER_FILLF, 1); DP(t, 0, RD_RASTER_FILLB, 1); }
@@ -3280,6 +3325,7 @@ IOReturn IrisXeProbe::mtlSpaceOp(UInt32 op, void *argp) {
 
     case kXeSpaceRun:
     case kXeSpaceDraw:
+    case kXeSpaceComputes:
     case kXeSpaceCompute: {
         IOLockLock(mtlJobLock);
         // v0.70.20: queued draws of the same space go on behind the running job (their slot sets keep them apart)
@@ -3293,8 +3339,9 @@ IOReturn IrisXeProbe::mtlSpaceOp(UInt32 op, void *argp) {
         }
         UInt32 seq = 0;
         mtlLastDone = false;
-        bool render = op == kXeSpaceCompute || op == kXeSpaceDraw;
-        int r = op == kXeSpaceDraw ? mtlRunDraw3D(a, &seq) : render ? mtlRunCompute(a, &seq) : mtlRunBlit(a->cmds, a->count, a->timeoutMS, &seq);
+        bool render = op != kXeSpaceRun;
+        int r = op == kXeSpaceDraw ? mtlRunDraw3D(a, &seq) : op == kXeSpaceCompute ? mtlRunCompute(a, 1, a->timeoutMS, &seq) :
+                op == kXeSpaceComputes ? mtlRunCompute((const XeSpaceArgs *)(uintptr_t)a->va, a->count, a->timeoutMS, &seq) : mtlRunBlit(a->cmds, a->count, a->timeoutMS, &seq);
         if (seq) { mtlLastSeq = seq; mtlLastRender = render; }
         mtlLastDone = r == 0 || seq == 0;              // not submitted at all = nothing running
         if (op == kXeSpaceDraw && mtlAsyncPend) { mtlLastDone = false; a->va = mtlAsyncSeq; }   // v0.63.0: still running

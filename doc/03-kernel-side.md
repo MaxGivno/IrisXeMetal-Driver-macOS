@@ -72,7 +72,8 @@ skipped frames, flush time and timeouts.
 **Video** (`IrisXeVideo.cpp`): Apple's Ice Lake (Gen11) video driver writes the command buffers; we run them on VCS0
 of the Gen12 GPU and resolve the CodecHAL patch tokens. H.264 works and is on by default (`-irisxenovideo` turns it off).
 HEVC is only recorded (`debug.irisxe_hevc=1`): Gen12 HCP commands are longer than Gen11's, so a translator is needed
-(ROADMAP 2.2). Safari can't use it: its GPU process sandbox only loads drivers from `/System/Library`.
+(ROADMAP 2.2). VideoToolbox loads that driver through `IrisXeVADriver.bundle` (`src/va/`), which leaves out its filters
+and encoders: they do not run on this GPU (`debug.irisxe_vadriver=0`: Apple's driver directly). Safari can't use it: its GPU process sandbox only loads drivers from `/System/Library`.
 
 ## IrisXeAGDC.kext
 

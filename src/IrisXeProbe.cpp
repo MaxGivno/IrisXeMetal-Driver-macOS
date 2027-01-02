@@ -118,6 +118,7 @@ bool IrisXeProbe::start(IOService *provider) {
 
     map->release();
     if (gpuCore) gpuStart(pci);
+    pci->setProperty("IrisXe-ClipDistances", "1");             // v0.70.83: XeDrawDesc.clipMask is known here (the Metal driver asks)
     setProperty("IrisXe-ProbeStatus", "done (read-only)");
     LOG("report done (read-only)");
     return true;

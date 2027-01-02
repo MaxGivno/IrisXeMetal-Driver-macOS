@@ -43,6 +43,9 @@ private:
     IOLock *oledLock = nullptr;
     IrisXeOledBrightness oledPanel;
     bool oledAwake = false;
+    bool oledNoPwm = false;         // this panel, and the firmware left the PWM off: brightness goes over AUX only
+    UInt32 oledLevel = 1024;        // last level macOS asked for (of 1024)
+    bool oledWanted = false;        // debug.irisxe_oledbl=1 was set: turn AUX brightness on again after a wake
     bool oledSet(UInt32 level, UInt32 maximum);
     void oledPower(bool awake);
 
@@ -141,6 +144,7 @@ private:
 public:
     // Backlight (used by IrisXeBacklight)
     bool   backlightAvailable() const;
+    bool brightnessAvailable() const { return oledNoPwm || backlightAvailable(); }
     UInt32 backlightLevel(UInt32 maxLevel) const;
     void   setBacklightLevel(UInt32 level, UInt32 maxLevel);
     void   noteBrightness(const char *key, UInt32 value);   // diagnostics
