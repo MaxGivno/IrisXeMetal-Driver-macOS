@@ -104,7 +104,7 @@ struct XeDrawDesc {
     uint64_t ibVA;                                // indexed draw: index buffer (+ offset); vertexStart = 0, vertexCount = index count
     uint32_t ibSize, ibType;                      // bytes; 0 = not indexed, 1 = uint16, 2 = uint32 (restart index 0xFFFF / 0xFFFFFFFF)
     int32_t  baseVertex;
-    uint32_t pad;
+    uint32_t clipMask;                            // v0.70.83: clip distances to test, bit k = distance k. An older Core refuses it unless 0 (it was pad)
     struct XeDrawDS ds;                           // v0.34.0
     // v0.47.0: vertex textures / samplers (VS binding table entry k / VS sampler k)
     uint32_t nvtex, nvsamp;

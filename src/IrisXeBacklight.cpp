@@ -92,7 +92,7 @@ void IrisXeBacklight::saveLevel() {
 
 bool IrisXeBacklight::setDisplay(IODisplay *newDisplay) {
     display = newDisplay;            // not retained (same as Apple's handlers)
-    if (!display || !fb || !fb->backlightAvailable()) return false;
+    if (!display || !fb || !fb->brightnessAvailable()) return false;
 
     OSObject *prop = display->copyProperty(gIODisplayParametersKey);
     OSDictionary *current = OSDynamicCast(OSDictionary, prop);
