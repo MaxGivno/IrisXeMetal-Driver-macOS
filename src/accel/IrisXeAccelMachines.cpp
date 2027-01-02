@@ -619,13 +619,13 @@ bool irisxeBindSurface(IOAccelTask *task, UInt64 va, IOMemoryDescriptor *md) {
     bool ok = false;
     IOLockLock(l);
     int best = -1;
-    for (int i = 0; i < XE_MAX_MAPS; i++) {
-        XeMapEntry &e = sMaps[i];
+    for (UInt32 i = 0; i < sMapEnd; i++) {
+        XeMapEntry &e = mapAt(i);
         if (!e.map || e.task != task || (UInt64)e.map->getGPUVirtualAddress() != va) continue;
-        if (best < 0 || e.seq > sMaps[best].seq) best = i;
+        if (best < 0 || e.seq > mapAt((UInt32)best).seq) best = (int)i;
     }
     if (best >= 0) {
-        XeMapEntry &e = sMaps[best];
+        XeMapEntry &e = mapAt((UInt32)best);
         UInt64 have = ((UInt64)md->getLength() + 4095) & ~4095ULL;
         if (e.wired) ok = e.md == md;              // the family may initialize two resources for one request
         else if ((UInt64)e.map->getLength() <= have && md->prepare() == kIOReturnSuccess) {
